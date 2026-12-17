@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <link rel="icon" type="image/png" href="./assets/aistudio/B_-Express_c89a0b35.png" />
+    <title>B-Express - Nakonde Only</title>
+    <meta name="description" content="Nakonde-only ride-hailing platform connecting riders, subscribed drivers, and dispatch admins across Nakonde Town and the Zambia-Tanzania border." />
+    <meta property="og:title" content="B-Express - Nakonde Only" />
+    <meta property="og:description" content="Nakonde-only ride-hailing platform connecting riders, subscribed drivers, and dispatch admins across Nakonde Town and the Zambia-Tanzania border." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  </head>
+  <body class="bg-white text-neutral-950 antialiased selection:bg-[#FFD600] selection:text-neutral-950">
+    <div id="root"></div>
+    <noscript>
+      <div style="padding: 24px; font-family: system-ui, sans-serif; text-align: center;">
+        Please enable JavaScript to open B-Express Nakonde.
+      </div>
+    </noscript>
+    <script type="module" src="/src/main.tsx"></script>
+    <script data-gh-pages-root-fallback>
+      (function () {
+        // Only runs if a static host serves this unbuilt root index.html directly.
+        // Stripped automatically from compiled dist/ and docs/ builds.
+        var host = window.location.hostname || '';
+        if (!host || host === 'localhost' || host === '127.0.0.1' || host.endsWith('.run.app')) {
+          return;
+        }
+        var path = window.location.pathname || '/';
+        var base = path.endsWith('/') ? path : path.replace(/\/[^/]*\.[^/]*$/, '/');
+        if (!base.endsWith('/')) base += '/';
+        var suffix = window.location.search + window.location.hash;
+
+        function tryRedirect(folder) {
+          return fetch(base + folder + '/index.html', { cache: 'no-store' })
+            .then(function (r) {
+              if (!r.ok) return false;
+              return r.text().then(function (html) {
+                if (html && html.indexOf('/src/main.tsx') === -1 && html.indexOf('assets/') !== -1) {
+                  window.location.replace(base + folder + '/' + suffix);
+                  return true;
+                }
+                return false;
+              });
+            })
+            .catch(function () {
+              return false;
+            });
+        }
+
+        tryRedirect('docs').then(function (redirected) {
+          if (redirected) return;
+          return tryRedirect('dist').then(function (redirectedDist) {
+            if (redirectedDist) return;
+            window.setTimeout(function () {
+              var root = document.getElementById('root');
+              if (root && root.childElementCount === 0) {
+                root.innerHTML =
+                  '<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:system-ui,sans-serif;background:#eff6ff;color:#172554;">' +
+                  '<div style="max-width:460px;background:#fff;border:1px solid #bfdbfe;border-radius:20px;padding:24px;box-shadow:0 10px 30px rgba(30,58,138,.08);">' +
+                  '<h1 style="margin:0 0 8px;font-size:20px;font-weight:800;">B-Express Nakonde — Launching</h1>' +
+                  '<p style="margin:0 0 12px;font-size:14px;line-height:1.5;color:#334155;">GitHub Pages is still serving unbuilt root source files. Complete one of these steps in your GitHub repository:</p>' +
+                  '<ol style="margin:0;padding-left:18px;font-size:13px;line-height:1.7;color:#1e293b;">' +
+                  '<li>Open <b>Settings → Pages</b> and change Source to <b>GitHub Actions</b> (recommended).</li>' +
+                  '<li>Then open the <b>Actions</b> tab and click <b>Run workflow</b> on <b>Deploy B-Express Nakonde to GitHub Pages</b>.</li>' +
+                  '<li>Wait ~1 minute and refresh this page.</li>' +
+                  '</ol></div></div>';
+              }
+            }, 800);
+          });
+        });
+      })();
+    </script>
+  </body>
+</html>

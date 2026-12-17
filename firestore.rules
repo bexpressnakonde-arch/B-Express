@@ -1,0 +1,892 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPromoCodeId(code) {
+      return code is string && code.size() >= 3 && code.size() <= 24 && code.matches('^[A-Z0-9_\\-]+$');
+    }
+
+    function isValidReceiptCodeId(code) {
+      return code is string && code.size() >= 6 && code.size() <= 32 && code.matches('^[A-Z0-9_\\-]+$');
+    }
+
+    function isValidEmailId(id) {
+      return id is string && id.size() >= 5 && id.size() <= 160 && id.matches('^[^/\\s]+@[^/\\s]+\\.[^/\\s]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isMainAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'bexpressnakonde@gmail.com';
+    }
+
+    function isAdmin() {
+      return isMainAdmin();
+    }
+
+    function isNakondeCoord(lat, lng) {
+      return lat is number && lng is number &&
+        lat >= -9.40 && lat <= -9.30 &&
+        lng >= 32.75 && lng <= 32.85;
+    }
+
+    // --- Validation Blueprints ---
+
+    function isValidCustomer(data) {
+      return data.keys().hasAll(['uid', 'name', 'phone', 'email', 'photoUrl', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'name', 'phone', 'email', 'photoUrl', 'role', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.phone is string && data.phone.size() <= 32 &&
+        data.email is string && data.email.size() <= 160 &&
+        data.photoUrl is string && data.photoUrl.size() <= 500 &&
+        data.role == 'customer' &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDriver(data) {
+      return data.keys().hasAll([
+          'uid', 'name', 'phone', 'nrc', 'licenseNumber', 'vehicleType', 'carModel', 'carPlate',
+          'carPhoto', 'driverPhoto', 'momoNumber', 'isOnline', 'status',
+          'subscriptionPlan', 'subscriptionStatus', 'subscriptionStartDate', 'subscriptionEndDate',
+          'lat', 'lng', 'heading', 'ratingAvg', 'ratingCount', 'totalRides', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'name', 'phone', 'nrc', 'licenseNumber', 'vehicleType', 'carModel', 'carPlate',
+          'carPhoto', 'driverPhoto', 'momoNumber', 'isOnline', 'isBusy', 'isMoving', 'speedKmh', 'status',
+          'subscriptionPlan', 'subscriptionStatus', 'subscriptionStartDate', 'subscriptionEndDate',
+          'lat', 'lng', 'heading', 'ratingAvg', 'ratingCount', 'totalRides', 'lastReceiptCode',
+          'referralPromoCode', 'referralPromoOwnerUid',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
+        data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 32 &&
+        data.nrc is string && data.nrc.size() >= 4 && data.nrc.size() <= 40 &&
+        data.licenseNumber is string && data.licenseNumber.size() >= 3 && data.licenseNumber.size() <= 40 &&
+        data.vehicleType in ['car', 'motorcycle'] &&
+        data.carModel is string && data.carModel.size() >= 2 && data.carModel.size() <= 80 &&
+        data.carPlate is string && data.carPlate.size() >= 3 && data.carPlate.size() <= 24 &&
+        data.carPhoto is string && data.carPhoto.size() <= 200000 &&
+        data.driverPhoto is string && data.driverPhoto.size() <= 200000 &&
+        data.momoNumber is string && data.momoNumber.size() >= 6 && data.momoNumber.size() <= 32 &&
+        data.isOnline is bool &&
+        (!('isBusy' in data.keys()) || data.isBusy is bool) &&
+        (!('isMoving' in data.keys()) || data.isMoving is bool) &&
+        (!('speedKmh' in data.keys()) || (data.speedKmh is number && data.speedKmh >= 0 && data.speedKmh <= 200)) &&
+        data.status in ['pending', 'active', 'blocked'] &&
+        data.subscriptionPlan in ['none', 'weekly', 'monthly'] &&
+        data.subscriptionStatus in ['none', 'pending', 'code_issued', 'active', 'expired'] &&
+        data.subscriptionStartDate is number && data.subscriptionStartDate >= 0 &&
+        data.subscriptionEndDate is number && data.subscriptionEndDate >= 0 &&
+        isNakondeCoord(data.lat, data.lng) &&
+        data.heading is number && data.heading >= 0 && data.heading <= 360 &&
+        data.ratingAvg is number && data.ratingAvg >= 0 && data.ratingAvg <= 5 &&
+        data.ratingCount is number && data.ratingCount >= 0 &&
+        data.totalRides is number && data.totalRides >= 0 &&
+        (!('lastReceiptCode' in data.keys()) || (data.lastReceiptCode is string && data.lastReceiptCode.size() <= 32)) &&
+        (!('referralPromoCode' in data.keys()) || (data.referralPromoCode is string && data.referralPromoCode.size() <= 24)) &&
+        (!('referralPromoOwnerUid' in data.keys()) || (data.referralPromoOwnerUid is string && data.referralPromoOwnerUid.size() <= 128)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDriverPublic(data) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'vehicleType', 'carModel', 'carPlate', 'carPhoto', 'driverPhoto',
+          'isOnline', 'status', 'subscriptionPlan', 'subscriptionStatus', 'subscriptionStartDate', 'subscriptionEndDate',
+          'lat', 'lng', 'heading', 'ratingAvg', 'ratingCount', 'totalRides', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'displayName', 'vehicleType', 'carModel', 'carPlate', 'carPhoto', 'driverPhoto',
+          'isOnline', 'isBusy', 'isMoving', 'speedKmh', 'status', 'subscriptionPlan', 'subscriptionStatus', 'subscriptionStartDate', 'subscriptionEndDate',
+          'lat', 'lng', 'heading', 'ratingAvg', 'ratingCount', 'totalRides',
+          'referralPromoCode', 'referralPromoOwnerUid', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 100 &&
+        data.vehicleType in ['car', 'motorcycle'] &&
+        data.carModel is string && data.carModel.size() >= 2 && data.carModel.size() <= 80 &&
+        data.carPlate is string && data.carPlate.size() >= 3 && data.carPlate.size() <= 24 &&
+        data.carPhoto is string && data.carPhoto.size() <= 200000 &&
+        data.driverPhoto is string && data.driverPhoto.size() <= 200000 &&
+        data.isOnline is bool &&
+        (!('isBusy' in data.keys()) || data.isBusy is bool) &&
+        (!('isMoving' in data.keys()) || data.isMoving is bool) &&
+        (!('speedKmh' in data.keys()) || (data.speedKmh is number && data.speedKmh >= 0 && data.speedKmh <= 200)) &&
+        data.status in ['pending', 'active', 'blocked'] &&
+        data.subscriptionPlan in ['none', 'weekly', 'monthly'] &&
+        data.subscriptionStatus in ['none', 'pending', 'code_issued', 'active', 'expired'] &&
+        data.subscriptionStartDate is number && data.subscriptionStartDate >= 0 &&
+        data.subscriptionEndDate is number && data.subscriptionEndDate >= 0 &&
+        isNakondeCoord(data.lat, data.lng) &&
+        data.heading is number && data.heading >= 0 && data.heading <= 360 &&
+        data.ratingAvg is number && data.ratingAvg >= 0 && data.ratingAvg <= 5 &&
+        data.ratingCount is number && data.ratingCount >= 0 &&
+        data.totalRides is number && data.totalRides >= 0 &&
+        (!('referralPromoCode' in data.keys()) || (data.referralPromoCode is string && data.referralPromoCode.size() <= 24)) &&
+        (!('referralPromoOwnerUid' in data.keys()) || (data.referralPromoOwnerUid is string && data.referralPromoOwnerUid.size() <= 128)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdmin(data) {
+      return data.keys().hasAll(['email', 'addedBy', 'role', 'createdAt']) &&
+        data.keys().hasOnly(['email', 'addedBy', 'role', 'createdAt']) &&
+        isValidEmailId(data.email) &&
+        data.addedBy is string && data.addedBy.size() >= 1 && data.addedBy.size() <= 160 &&
+        data.role in ['super_admin', 'admin'] &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAdminAlert(data) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'photoUrl', 'reason', 'read', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'name', 'photoUrl', 'reason', 'read', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.photoUrl is string && data.photoUrl.size() <= 500 &&
+        data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 160 &&
+        data.read is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidPromoCode(data) {
+      return data.keys().hasAll([
+          'requesterUid', 'requesterName', 'requesterEmail', 'requesterPhone', 'momoNumber',
+          'socialPlatform', 'socialHandle', 'followersCount', 'code',
+          'discountPercent', 'commissionPerRideZmw', 'paidOutZmw', 'status',
+          'reviewedByAdmin', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'requesterUid', 'requesterName', 'requesterEmail', 'requesterPhone', 'momoNumber',
+          'socialPlatform', 'socialHandle', 'followersCount', 'code',
+          'discountPercent', 'commissionPerRideZmw', 'paidOutZmw', 'lastPayoutMethod', 'lastPayoutAmountZmw',
+          'status', 'reviewedByAdmin', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.requesterUid) &&
+        data.requesterName is string && data.requesterName.size() >= 2 && data.requesterName.size() <= 100 &&
+        data.requesterEmail is string && data.requesterEmail.size() <= 160 &&
+        data.requesterPhone is string && data.requesterPhone.size() >= 6 && data.requesterPhone.size() <= 32 &&
+        data.momoNumber is string && data.momoNumber.size() >= 6 && data.momoNumber.size() <= 32 &&
+        data.socialPlatform is string && data.socialPlatform.size() >= 2 && data.socialPlatform.size() <= 40 &&
+        data.socialHandle is string && data.socialHandle.size() >= 2 && data.socialHandle.size() <= 160 &&
+        data.followersCount is number && data.followersCount >= 0 && data.followersCount <= 100000000 &&
+        isValidPromoCodeId(data.code) &&
+        data.discountPercent is number && data.discountPercent >= 0 && data.discountPercent <= 90 &&
+        data.commissionPerRideZmw is number && data.commissionPerRideZmw >= 0 && data.commissionPerRideZmw <= 500 &&
+        data.paidOutZmw is number && data.paidOutZmw >= 0 && data.paidOutZmw <= 1000000 &&
+        (!('lastPayoutMethod' in data.keys()) || data.lastPayoutMethod in ['cash', 'momo']) &&
+        (!('lastPayoutAmountZmw' in data.keys()) || (data.lastPayoutAmountZmw is number && data.lastPayoutAmountZmw >= 0 && data.lastPayoutAmountZmw <= 1000000)) &&
+        data.status in ['pending', 'active', 'rejected', 'paused'] &&
+        data.reviewedByAdmin is string && data.reviewedByAdmin.size() <= 160 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPromoCodePublic(data) {
+      return data.keys().hasAll(['code', 'ownerUid', 'discountPercent', 'commissionPerRideZmw', 'status', 'updatedAt']) &&
+        data.keys().hasOnly(['code', 'ownerUid', 'discountPercent', 'commissionPerRideZmw', 'status', 'updatedAt']) &&
+        isValidPromoCodeId(data.code) &&
+        isValidId(data.ownerUid) &&
+        data.discountPercent is number && data.discountPercent >= 0 && data.discountPercent <= 90 &&
+        data.commissionPerRideZmw is number && data.commissionPerRideZmw >= 0 && data.commissionPerRideZmw <= 500 &&
+        data.status in ['active', 'paused'] &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRide(data) {
+      return data.keys().hasAll([
+          'customerId', 'customerName', 'customerPhone', 'customerPhoto', 'requestedVehicleType',
+          'driverId', 'driverName', 'driverPhone', 'driverMomo', 'driverVehicleType', 'driverCar', 'driverPlate', 'driverPhoto',
+          'pickupName', 'pickupLat', 'pickupLng',
+          'dropoffName', 'dropoffLat', 'dropoffLng',
+          'distanceKm', 'durationMins', 'priceZmw',
+          'promoCode', 'promoOwnerUid', 'promoDiscountZmw', 'promoCommissionZmw',
+          'status', 'pickedUpAt', 'currentOfferDriverId', 'offerExpiresAt', 'offeredDriverIds',
+          'paymentMethod', 'paidMarkedByDriver', 'rating', 'ratingComment',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'customerId', 'customerName', 'customerPhone', 'customerPhoto', 'requestedVehicleType', 'rideCategory',
+          'driverId', 'driverName', 'driverPhone', 'driverMomo', 'driverVehicleType', 'driverCar', 'driverPlate', 'driverPhoto',
+          'pickupName', 'pickupLat', 'pickupLng',
+          'dropoffName', 'dropoffLat', 'dropoffLng',
+          'distanceKm', 'durationMins', 'priceZmw',
+          'peakHourApplied', 'peakSurchargeZmw',
+          'promoCode', 'promoOwnerUid', 'promoDiscountZmw', 'promoCommissionZmw', 'firstTimePromoApplied',
+          'status', 'pickedUpAt', 'currentOfferDriverId', 'offerExpiresAt', 'offeredDriverIds',
+          'paymentMethod', 'paidMarkedByDriver', 'rating', 'ratingComment',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.customerId) &&
+        data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100 &&
+        data.customerPhone is string && data.customerPhone.size() <= 32 &&
+        data.customerPhoto is string && data.customerPhoto.size() <= 500 &&
+        data.requestedVehicleType in ['any', 'car', 'motorcycle'] &&
+        (!('rideCategory' in data.keys()) || data.rideCategory in ['car_economy', 'car_comfort', 'car_executive', 'moto_budget', 'moto_express']) &&
+        data.driverId is string && data.driverId.size() <= 128 &&
+        data.driverName is string && data.driverName.size() <= 100 &&
+        data.driverPhone is string && data.driverPhone.size() <= 32 &&
+        data.driverMomo is string && data.driverMomo.size() <= 32 &&
+        data.driverVehicleType in ['car', 'motorcycle'] &&
+        data.driverCar is string && data.driverCar.size() <= 80 &&
+        data.driverPlate is string && data.driverPlate.size() <= 24 &&
+        data.driverPhoto is string && data.driverPhoto.size() <= 200000 &&
+        data.pickupName is string && data.pickupName.size() >= 1 && data.pickupName.size() <= 160 &&
+        isNakondeCoord(data.pickupLat, data.pickupLng) &&
+        data.dropoffName is string && data.dropoffName.size() >= 1 && data.dropoffName.size() <= 160 &&
+        isNakondeCoord(data.dropoffLat, data.dropoffLng) &&
+        data.distanceKm is number && data.distanceKm >= 0 && data.distanceKm <= 50 &&
+        data.durationMins is number && data.durationMins >= 0 && data.durationMins <= 240 &&
+        data.priceZmw is number && data.priceZmw >= 0 && data.priceZmw <= 2000 &&
+        (!('peakHourApplied' in data.keys()) || data.peakHourApplied is bool) &&
+        (!('peakSurchargeZmw' in data.keys()) || (data.peakSurchargeZmw is number && data.peakSurchargeZmw >= 0 && data.peakSurchargeZmw <= 500)) &&
+        data.promoCode is string && data.promoCode.size() <= 24 &&
+        data.promoOwnerUid is string && data.promoOwnerUid.size() <= 128 &&
+        data.promoDiscountZmw is number && data.promoDiscountZmw >= 0 && data.promoDiscountZmw <= 500 &&
+        data.promoCommissionZmw is number && data.promoCommissionZmw >= 0 && data.promoCommissionZmw <= 500 &&
+        (!('firstTimePromoApplied' in data.keys()) || data.firstTimePromoApplied is bool) &&
+        data.status in ['searching', 'offered', 'accepted', 'arriving', 'in_progress', 'completed', 'cancelled'] &&
+        data.pickedUpAt is number && data.pickedUpAt >= 0 &&
+        data.currentOfferDriverId is string && data.currentOfferDriverId.size() <= 128 &&
+        data.offerExpiresAt is number && data.offerExpiresAt >= 0 &&
+        data.offeredDriverIds is list && data.offeredDriverIds.size() <= 20 &&
+        (data.offeredDriverIds.size() == 0 || data.offeredDriverIds[0] is string) &&
+        data.paymentMethod in ['pending', 'cash', 'momo'] &&
+        data.paidMarkedByDriver is bool &&
+        data.rating is number && data.rating >= 0 && data.rating <= 5 &&
+        data.ratingComment is string && data.ratingComment.size() <= 300 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSubscription(data) {
+      return data.keys().hasAll([
+          'driverId', 'driverName', 'driverPhone', 'driverCar', 'planType',
+          'amountZmw', 'startDate', 'endDate', 'status',
+          'receiptImage', 'momoReference', 'approvedByAdmin',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'driverId', 'driverName', 'driverPhone', 'driverCar', 'vehicleType', 'planType',
+          'paymentMode', 'adminVerifiedPaymentMode', 'adminEmailSentTo',
+          'amountZmw', 'startDate', 'endDate', 'status',
+          'receiptCode', 'receiptImage', 'momoReference', 'promoCode', 'promoDiscountZmw',
+          'approvedByAdmin', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.driverId) &&
+        data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 100 &&
+        data.driverPhone is string && data.driverPhone.size() <= 32 &&
+        data.driverCar is string && data.driverCar.size() <= 80 &&
+        (!('vehicleType' in data.keys()) || data.vehicleType in ['car', 'motorcycle']) &&
+        data.planType in ['weekly', 'monthly'] &&
+        (!('paymentMode' in data.keys()) || data.paymentMode in ['cash', 'momo', 'bank']) &&
+        (!('adminVerifiedPaymentMode' in data.keys()) || data.adminVerifiedPaymentMode in ['cash', 'momo', 'bank']) &&
+        (!('adminEmailSentTo' in data.keys()) || (data.adminEmailSentTo is string && data.adminEmailSentTo.size() <= 160)) &&
+        data.amountZmw is number && data.amountZmw > 0 && data.amountZmw <= 10000 &&
+        data.startDate is number && data.startDate >= 0 &&
+        data.endDate is number && data.endDate >= 0 &&
+        data.status in ['pending', 'code_issued', 'active', 'expired', 'rejected'] &&
+        (!('receiptCode' in data.keys()) || (data.receiptCode is string && data.receiptCode.size() <= 32)) &&
+        data.receiptImage is string && data.receiptImage.size() <= 200000 &&
+        data.momoReference is string && data.momoReference.size() >= 2 && data.momoReference.size() <= 120 &&
+        (!('promoCode' in data.keys()) || (data.promoCode is string && data.promoCode.size() <= 24)) &&
+        (!('promoDiscountZmw' in data.keys()) || (data.promoDiscountZmw is number && data.promoDiscountZmw >= 0 && data.promoDiscountZmw <= 1000)) &&
+        data.approvedByAdmin is string && data.approvedByAdmin.size() <= 160 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminSubCode(data) {
+      return data.keys().hasAll([
+          'subscriptionId', 'driverId', 'driverName', 'driverPhone',
+          'vehicleType', 'planType', 'paymentMode', 'amountZmw',
+          'adminCode', 'recipientEmail', 'emailDispatched',
+          'verified', 'verifiedAt', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'subscriptionId', 'driverId', 'driverName', 'driverPhone',
+          'vehicleType', 'planType', 'paymentMode', 'amountZmw',
+          'adminCode', 'recipientEmail', 'emailDispatched',
+          'verified', 'verifiedAt', 'createdAt'
+        ]) &&
+        isValidId(data.subscriptionId) &&
+        isValidId(data.driverId) &&
+        data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 100 &&
+        data.driverPhone is string && data.driverPhone.size() <= 32 &&
+        data.vehicleType in ['car', 'motorcycle'] &&
+        data.planType in ['weekly', 'monthly'] &&
+        data.paymentMode in ['cash', 'momo', 'bank'] &&
+        data.amountZmw is number && data.amountZmw > 0 && data.amountZmw <= 10000 &&
+        isValidReceiptCodeId(data.adminCode) &&
+        data.recipientEmail == 'bexpressnakonde@gmail.com' &&
+        data.emailDispatched is bool &&
+        data.verified is bool &&
+        data.verifiedAt is number && data.verifiedAt >= 0 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidSubscriptionReceipt(data) {
+      return data.keys().hasAll([
+          'code', 'subscriptionId', 'driverId', 'driverName', 'vehicleType',
+          'planType', 'amountZmw', 'status', 'issuedByAdmin', 'redeemedAt', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'code', 'subscriptionId', 'driverId', 'driverName', 'vehicleType',
+          'planType', 'amountZmw', 'status', 'issuedByAdmin', 'redeemedAt', 'createdAt'
+        ]) &&
+        isValidReceiptCodeId(data.code) &&
+        isValidId(data.subscriptionId) &&
+        isValidId(data.driverId) &&
+        data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 100 &&
+        data.vehicleType in ['car', 'motorcycle'] &&
+        data.planType in ['weekly', 'monthly'] &&
+        data.amountZmw is number && data.amountZmw > 0 && data.amountZmw <= 10000 &&
+        data.status in ['issued', 'redeemed'] &&
+        data.issuedByAdmin is string && data.issuedByAdmin.size() >= 3 && data.issuedByAdmin.size() <= 160 &&
+        data.redeemedAt is number && data.redeemedAt >= 0 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidSettings(data) {
+      return data.keys().hasAll([
+          'baseFare', 'perKmRate', 'withinTownFlat', 'marketToBorderPrice',
+          'townToTundumaPrice', 'shortTripMin', 'shortTripMax',
+          'longTripMin', 'longTripMax', 'motorcycleDiscountRatio',
+          'weeklySubscriptionZmw', 'monthlySubscriptionZmw',
+          'motoWeeklySubscriptionZmw', 'motoMonthlySubscriptionZmw',
+          'adminMomoNumber', 'adminMomoName', 'updatedBy', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'baseFare', 'perKmRate', 'withinTownFlat', 'marketToBorderPrice',
+          'townToTundumaPrice', 'shortTripMin', 'shortTripMax',
+          'longTripMin', 'longTripMax', 'motorcycleDiscountRatio',
+          'carEconomyMultiplier', 'carComfortMultiplier', 'carExecutiveMultiplier',
+          'motoBaseFare', 'motoPerKmRate', 'motoWithinTownFlat', 'motoMarketToBorderPrice',
+          'motoBudgetMultiplier', 'motoExpressMultiplier',
+          'peakHoursEnabled', 'peakHoursForceActive',
+          'peakMorningStartHour', 'peakMorningEndHour',
+          'peakEveningStartHour', 'peakEveningEndHour', 'peakSurchargePercent',
+          'weeklySubscriptionZmw', 'monthlySubscriptionZmw',
+          'motoWeeklySubscriptionZmw', 'motoMonthlySubscriptionZmw',
+          'adminMomoNumber', 'adminMomoName', 'updatedBy', 'updatedAt'
+        ]) &&
+        data.baseFare is number && data.baseFare >= 0 && data.baseFare <= 500 &&
+        data.perKmRate is number && data.perKmRate >= 0 && data.perKmRate <= 200 &&
+        data.withinTownFlat is number && data.withinTownFlat >= 0 && data.withinTownFlat <= 500 &&
+        data.marketToBorderPrice is number && data.marketToBorderPrice >= 0 && data.marketToBorderPrice <= 500 &&
+        data.townToTundumaPrice is number && data.townToTundumaPrice >= 0 && data.townToTundumaPrice <= 500 &&
+        data.shortTripMin is number && data.shortTripMin >= 0 && data.shortTripMin <= 500 &&
+        data.shortTripMax is number && data.shortTripMax >= 0 && data.shortTripMax <= 500 &&
+        data.longTripMin is number && data.longTripMin >= 0 && data.longTripMin <= 1000 &&
+        data.longTripMax is number && data.longTripMax >= 0 && data.longTripMax <= 1000 &&
+        data.motorcycleDiscountRatio is number && data.motorcycleDiscountRatio >= 0.3 && data.motorcycleDiscountRatio <= 1 &&
+        (!('carEconomyMultiplier' in data.keys()) || (data.carEconomyMultiplier is number && data.carEconomyMultiplier >= 0.3 && data.carEconomyMultiplier <= 5)) &&
+        (!('carComfortMultiplier' in data.keys()) || (data.carComfortMultiplier is number && data.carComfortMultiplier >= 0.3 && data.carComfortMultiplier <= 5)) &&
+        (!('carExecutiveMultiplier' in data.keys()) || (data.carExecutiveMultiplier is number && data.carExecutiveMultiplier >= 0.3 && data.carExecutiveMultiplier <= 5)) &&
+        (!('motoBaseFare' in data.keys()) || (data.motoBaseFare is number && data.motoBaseFare >= 0 && data.motoBaseFare <= 500)) &&
+        (!('motoPerKmRate' in data.keys()) || (data.motoPerKmRate is number && data.motoPerKmRate >= 0 && data.motoPerKmRate <= 200)) &&
+        (!('motoWithinTownFlat' in data.keys()) || (data.motoWithinTownFlat is number && data.motoWithinTownFlat >= 0 && data.motoWithinTownFlat <= 500)) &&
+        (!('motoMarketToBorderPrice' in data.keys()) || (data.motoMarketToBorderPrice is number && data.motoMarketToBorderPrice >= 0 && data.motoMarketToBorderPrice <= 500)) &&
+        (!('motoBudgetMultiplier' in data.keys()) || (data.motoBudgetMultiplier is number && data.motoBudgetMultiplier >= 0.3 && data.motoBudgetMultiplier <= 5)) &&
+        (!('motoExpressMultiplier' in data.keys()) || (data.motoExpressMultiplier is number && data.motoExpressMultiplier >= 0.3 && data.motoExpressMultiplier <= 5)) &&
+        (!('peakHoursEnabled' in data.keys()) || data.peakHoursEnabled is bool) &&
+        (!('peakHoursForceActive' in data.keys()) || data.peakHoursForceActive is bool) &&
+        (!('peakMorningStartHour' in data.keys()) || (data.peakMorningStartHour is number && data.peakMorningStartHour >= 0 && data.peakMorningStartHour <= 23)) &&
+        (!('peakMorningEndHour' in data.keys()) || (data.peakMorningEndHour is number && data.peakMorningEndHour >= 0 && data.peakMorningEndHour <= 23)) &&
+        (!('peakEveningStartHour' in data.keys()) || (data.peakEveningStartHour is number && data.peakEveningStartHour >= 0 && data.peakEveningStartHour <= 23)) &&
+        (!('peakEveningEndHour' in data.keys()) || (data.peakEveningEndHour is number && data.peakEveningEndHour >= 0 && data.peakEveningEndHour <= 23)) &&
+        (!('peakSurchargePercent' in data.keys()) || (data.peakSurchargePercent is number && data.peakSurchargePercent >= 0 && data.peakSurchargePercent <= 50)) &&
+        data.weeklySubscriptionZmw is number && data.weeklySubscriptionZmw >= 10 && data.weeklySubscriptionZmw <= 10000 &&
+        data.monthlySubscriptionZmw is number && data.monthlySubscriptionZmw >= 10 && data.monthlySubscriptionZmw <= 10000 &&
+        data.motoWeeklySubscriptionZmw is number && data.motoWeeklySubscriptionZmw >= 10 && data.motoWeeklySubscriptionZmw <= 10000 &&
+        data.motoMonthlySubscriptionZmw is number && data.motoMonthlySubscriptionZmw >= 10 && data.motoMonthlySubscriptionZmw <= 10000 &&
+        data.adminMomoNumber is string && data.adminMomoNumber.size() >= 6 && data.adminMomoNumber.size() <= 32 &&
+        data.adminMomoName is string && data.adminMomoName.size() >= 2 && data.adminMomoName.size() <= 100 &&
+        data.updatedBy is string && data.updatedBy.size() <= 160 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAppConfig(data) {
+      return data.keys().hasAll([
+          'showIntroPage', 'introTitle', 'introSubtitle', 'introButtonText',
+          'homeTitle', 'homeSubtitle', 'promoBannerEnabled', 'promoBannerTitle', 'promoBannerText',
+          'requestRideButtonText', 'carButtonText', 'motoButtonText',
+          'driverPortalButtonText', 'promoButtonText',
+          'motorcyclesEnabled', 'promoCodesEnabled', 'allowNewDriverSignups',
+          'defaultPromoDiscountPercent', 'defaultPromoCommissionZmw', 'updatedBy', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'showIntroPage', 'introTitle', 'introSubtitle', 'introButtonText',
+          'homeTitle', 'homeSubtitle', 'promoBannerEnabled', 'promoBannerTitle', 'promoBannerText',
+          'requestRideButtonText', 'carButtonText', 'motoButtonText',
+          'driverPortalButtonText', 'promoButtonText',
+          'motorcyclesEnabled', 'promoCodesEnabled', 'allowNewDriverSignups',
+          'defaultPromoDiscountPercent', 'defaultPromoCommissionZmw', 'updatedBy', 'updatedAt'
+        ]) &&
+        data.showIntroPage is bool &&
+        data.introTitle is string && data.introTitle.size() >= 1 && data.introTitle.size() <= 120 &&
+        data.introSubtitle is string && data.introSubtitle.size() >= 1 && data.introSubtitle.size() <= 240 &&
+        data.introButtonText is string && data.introButtonText.size() >= 1 && data.introButtonText.size() <= 60 &&
+        data.homeTitle is string && data.homeTitle.size() >= 1 && data.homeTitle.size() <= 120 &&
+        data.homeSubtitle is string && data.homeSubtitle.size() >= 1 && data.homeSubtitle.size() <= 240 &&
+        data.promoBannerEnabled is bool &&
+        data.promoBannerTitle is string && data.promoBannerTitle.size() <= 100 &&
+        data.promoBannerText is string && data.promoBannerText.size() <= 240 &&
+        data.requestRideButtonText is string && data.requestRideButtonText.size() >= 1 && data.requestRideButtonText.size() <= 60 &&
+        data.carButtonText is string && data.carButtonText.size() >= 1 && data.carButtonText.size() <= 40 &&
+        data.motoButtonText is string && data.motoButtonText.size() >= 1 && data.motoButtonText.size() <= 40 &&
+        data.driverPortalButtonText is string && data.driverPortalButtonText.size() >= 1 && data.driverPortalButtonText.size() <= 60 &&
+        data.promoButtonText is string && data.promoButtonText.size() >= 1 && data.promoButtonText.size() <= 60 &&
+        data.motorcyclesEnabled is bool &&
+        data.promoCodesEnabled is bool &&
+        data.allowNewDriverSignups is bool &&
+        data.defaultPromoDiscountPercent is number && data.defaultPromoDiscountPercent >= 0 && data.defaultPromoDiscountPercent <= 90 &&
+        data.defaultPromoCommissionZmw is number && data.defaultPromoCommissionZmw >= 0 && data.defaultPromoCommissionZmw <= 500 &&
+        data.updatedBy is string && data.updatedBy.size() <= 160 &&
+        data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    match /users_customers/{uid} {
+      allow get: if isSignedIn() && (uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() && isValidId(uid) && uid == request.auth.uid &&
+        isValidCustomer(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(uid) &&
+        isValidCustomer(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (uid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'photoUrl', 'updatedAt']))
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /drivers/{driverId} {
+      allow get: if isSignedIn() && (driverId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() && isValidId(driverId) && driverId == request.auth.uid &&
+        isValidDriver(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().subscriptionPlan == 'none' &&
+        incoming().subscriptionStatus == 'none' &&
+        incoming().subscriptionStartDate == 0 &&
+        incoming().subscriptionEndDate == 0 &&
+        incoming().isOnline == false &&
+        (!('referralPromoCode' in incoming().keys()) || incoming().referralPromoCode == '' || (
+          isValidPromoCodeId(incoming().referralPromoCode) &&
+          exists(/databases/$(database)/documents/promo_codes_public/$(incoming().referralPromoCode)) &&
+          get(/databases/$(database)/documents/promo_codes_public/$(incoming().referralPromoCode)).data.status == 'active' &&
+          get(/databases/$(database)/documents/promo_codes_public/$(incoming().referralPromoCode)).data.ownerUid == incoming().referralPromoOwnerUid
+        )) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(driverId) &&
+        isValidDriver(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (driverId == request.auth.uid && (
+            // Action: Go Online/Offline, Update Nakonde GPS location & Stationary/Moving telemetry
+            (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'lat', 'lng', 'heading', 'isMoving', 'speedKmh', 'updatedAt']) &&
+              (!incoming().isOnline || (
+                existing().status == 'active' &&
+                existing().subscriptionStatus == 'active' &&
+                existing().subscriptionEndDate > request.time.toMillis()
+              ))) ||
+            // Action: Sync Mission Busy / Stationary State when accepting or completing a trip
+            (incoming().diff(existing()).affectedKeys().hasOnly(['isBusy', 'isMoving', 'speedKmh', 'updatedAt'])) ||
+            // Action: Submit Subscription Payment or Renewal (sets pending, forces offline)
+            (incoming().diff(existing()).affectedKeys().hasOnly(['subscriptionPlan', 'subscriptionStatus', 'isOnline', 'updatedAt']) &&
+              incoming().subscriptionStatus == 'pending' &&
+              incoming().isOnline == false) ||
+            // Action: Redeem Admin-Issued Once-Used Permit Code to Activate Driver & Start Subscription Countdown
+            (existing().subscriptionStatus == 'code_issued' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'subscriptionPlan', 'subscriptionStatus',
+                'subscriptionStartDate', 'subscriptionEndDate', 'lastReceiptCode', 'isOnline', 'updatedAt'
+              ]) &&
+              incoming().status == 'active' &&
+              incoming().subscriptionStatus == 'active' &&
+              incoming().isOnline == false &&
+              isValidReceiptCodeId(incoming().lastReceiptCode) &&
+              incoming().subscriptionStartDate > 0 &&
+              incoming().subscriptionEndDate > request.time.toMillis() &&
+              incoming().subscriptionEndDate > incoming().subscriptionStartDate &&
+              (incoming().subscriptionEndDate - incoming().subscriptionStartDate) <= 2678400000 &&
+              exists(/databases/$(database)/documents/subscription_receipts/$(incoming().lastReceiptCode)) &&
+              get(/databases/$(database)/documents/subscription_receipts/$(incoming().lastReceiptCode)).data.driverId == driverId &&
+              get(/databases/$(database)/documents/subscription_receipts/$(incoming().lastReceiptCode)).data.status == 'issued' &&
+              get(/databases/$(database)/documents/subscription_receipts/$(incoming().lastReceiptCode)).data.planType == incoming().subscriptionPlan &&
+              getAfter(/databases/$(database)/documents/subscription_receipts/$(incoming().lastReceiptCode)).data.status == 'redeemed') ||
+            // Action: Attach verified active Promo Code to driver account once
+            ((!('referralPromoCode' in existing().keys()) || existing().referralPromoCode == '') &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['referralPromoCode', 'referralPromoOwnerUid', 'updatedAt']) &&
+              isValidPromoCodeId(incoming().referralPromoCode) &&
+              exists(/databases/$(database)/documents/promo_codes_public/$(incoming().referralPromoCode)) &&
+              get(/databases/$(database)/documents/promo_codes_public/$(incoming().referralPromoCode)).data.status == 'active' &&
+              get(/databases/$(database)/documents/promo_codes_public/$(incoming().referralPromoCode)).data.ownerUid == incoming().referralPromoOwnerUid) ||
+            // Action: Auto-Expire & Block own driver access when subscription countdown finishes
+            (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'subscriptionStatus', 'isOnline', 'updatedAt']) &&
+              existing().subscriptionStatus == 'active' &&
+              existing().subscriptionEndDate <= request.time.toMillis() &&
+              incoming().subscriptionStatus == 'expired' &&
+              incoming().status == 'blocked' &&
+              incoming().isOnline == false) ||
+            // Action: Sync own aggregate rating/ride counts
+            (incoming().diff(existing()).affectedKeys().hasOnly(['ratingAvg', 'ratingCount', 'totalRides', 'updatedAt'])) ||
+            // Action: Update editable profile/vehicle fields
+            (incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'vehicleType', 'carModel', 'carPlate', 'carPhoto', 'driverPhoto', 'momoNumber', 'updatedAt']))
+          ))
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /drivers_public/{driverId} {
+      allow get: if isSignedIn() && (
+        driverId == request.auth.uid ||
+        isAdmin() ||
+        resource.data.referralPromoOwnerUid == request.auth.uid ||
+        (resource.data.status == 'active' && resource.data.isOnline == true)
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        resource.data.referralPromoOwnerUid == request.auth.uid ||
+        (resource.data.status == 'active' && resource.data.isOnline == true && resource.data.subscriptionStatus == 'active')
+      );
+      allow create: if isVerifiedUser() && isValidId(driverId) && driverId == request.auth.uid &&
+        isValidDriverPublic(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().subscriptionPlan == 'none' &&
+        incoming().subscriptionStatus == 'none' &&
+        incoming().subscriptionStartDate == 0 &&
+        incoming().subscriptionEndDate == 0 &&
+        incoming().isOnline == false &&
+        (!('referralPromoCode' in incoming().keys()) || incoming().referralPromoCode == '' || (
+          isValidPromoCodeId(incoming().referralPromoCode) &&
+          exists(/databases/$(database)/documents/promo_codes_public/$(incoming().referralPromoCode)) &&
+          get(/databases/$(database)/documents/promo_codes_public/$(incoming().referralPromoCode)).data.status == 'active' &&
+          get(/databases/$(database)/documents/promo_codes_public/$(incoming().referralPromoCode)).data.ownerUid == incoming().referralPromoOwnerUid
+        )) &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(driverId) &&
+        isValidDriverPublic(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (driverId == request.auth.uid && (
+            // Action: Go Online/Offline, Update GPS & Stationary/Moving telemetry
+            (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'lat', 'lng', 'heading', 'isMoving', 'speedKmh', 'updatedAt']) &&
+              (!incoming().isOnline || (
+                existing().status == 'active' &&
+                existing().subscriptionStatus == 'active' &&
+                existing().subscriptionEndDate > request.time.toMillis()
+              ))) ||
+            // Action: Sync Mission Busy / Stationary State when accepting or completing a trip
+            (incoming().diff(existing()).affectedKeys().hasOnly(['isBusy', 'isMoving', 'speedKmh', 'updatedAt'])) ||
+            // Action: Submit Subscription Payment or Renewal
+            (incoming().diff(existing()).affectedKeys().hasOnly(['subscriptionPlan', 'subscriptionStatus', 'isOnline', 'updatedAt']) &&
+              incoming().subscriptionStatus == 'pending' &&
+              incoming().isOnline == false) ||
+            // Action: Sync public driver activation upon valid once-used permit code redemption
+            (existing().subscriptionStatus == 'code_issued' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'subscriptionPlan', 'subscriptionStatus',
+                'subscriptionStartDate', 'subscriptionEndDate', 'isOnline', 'updatedAt'
+              ]) &&
+              incoming().status == 'active' &&
+              incoming().subscriptionStatus == 'active' &&
+              incoming().isOnline == false &&
+              incoming().subscriptionStartDate > 0 &&
+              incoming().subscriptionEndDate > request.time.toMillis() &&
+              getAfter(/databases/$(database)/documents/drivers/$(driverId)).data.status == 'active' &&
+              getAfter(/databases/$(database)/documents/drivers/$(driverId)).data.subscriptionStatus == 'active' &&
+              getAfter(/databases/$(database)/documents/drivers/$(driverId)).data.subscriptionPlan == incoming().subscriptionPlan &&
+              getAfter(/databases/$(database)/documents/drivers/$(driverId)).data.subscriptionEndDate == incoming().subscriptionEndDate) ||
+            // Action: Sync verified active Promo Code to public driver record
+            ((!('referralPromoCode' in existing().keys()) || existing().referralPromoCode == '') &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['referralPromoCode', 'referralPromoOwnerUid', 'updatedAt']) &&
+              isValidPromoCodeId(incoming().referralPromoCode) &&
+              getAfter(/databases/$(database)/documents/drivers/$(driverId)).data.referralPromoCode == incoming().referralPromoCode &&
+              getAfter(/databases/$(database)/documents/drivers/$(driverId)).data.referralPromoOwnerUid == incoming().referralPromoOwnerUid) ||
+            // Action: Auto-Expire & Block when countdown finishes
+            (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'subscriptionStatus', 'isOnline', 'updatedAt']) &&
+              existing().subscriptionStatus == 'active' &&
+              existing().subscriptionEndDate <= request.time.toMillis() &&
+              incoming().subscriptionStatus == 'expired' &&
+              incoming().status == 'blocked' &&
+              incoming().isOnline == false) ||
+            // Action: Sync driver profile display & ratings
+            (incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'vehicleType', 'carModel', 'carPlate', 'carPhoto', 'driverPhoto', 'totalRides', 'ratingAvg', 'ratingCount', 'updatedAt']))
+          ))
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /admins/{adminEmail} {
+      allow get, list: if isMainAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /admin_alerts/{alertId} {
+      allow get, list: if isAdmin();
+      allow create: if isVerifiedUser() && isValidId(alertId) &&
+        isValidAdminAlert(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().read == false &&
+        incoming().createdAt == request.time;
+      allow update: if isAdmin() && isValidId(alertId) &&
+        isValidAdminAlert(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      allow delete: if isAdmin();
+    }
+
+    match /promo_codes/{promoId} {
+      allow get: if isSignedIn() && (resource.data.requesterUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.requesterUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() && isValidId(promoId) &&
+        isValidPromoCode(incoming()) &&
+        incoming().requesterUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().paidOutZmw == 0 &&
+        (!('lastPayoutAmountZmw' in incoming().keys()) || incoming().lastPayoutAmountZmw == 0) &&
+        incoming().reviewedByAdmin == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(promoId) &&
+        isValidPromoCode(incoming()) &&
+        incoming().requesterUid == existing().requesterUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    match /promo_codes_public/{code} {
+      allow get: if isSignedIn();
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidPromoCodeId(code) &&
+        isValidPromoCodePublic(incoming()) &&
+        incoming().code == code &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    match /rides/{rideId} {
+      allow get: if isSignedIn() && (
+        resource.data.customerId == request.auth.uid ||
+        resource.data.driverId == request.auth.uid ||
+        resource.data.promoOwnerUid == request.auth.uid ||
+        resource.data.currentOfferDriverId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        resource.data.customerId == request.auth.uid ||
+        resource.data.driverId == request.auth.uid ||
+        resource.data.promoOwnerUid == request.auth.uid ||
+        (resource.data.status == 'offered' && resource.data.currentOfferDriverId == request.auth.uid)
+      );
+      allow create: if isVerifiedUser() && isValidId(rideId) &&
+        isValidRide(incoming()) &&
+        incoming().customerId == request.auth.uid &&
+        incoming().status in ['searching', 'offered'] &&
+        incoming().pickedUpAt == 0 &&
+        incoming().paidMarkedByDriver == false &&
+        incoming().paymentMethod == 'pending' &&
+        incoming().rating == 0 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(rideId) &&
+        isValidRide(incoming()) &&
+        incoming().customerId == existing().customerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (existing().status != 'completed' && existing().status != 'cancelled' && (
+            // Action: Customer dispatches next driver or cancels active ride
+            (existing().customerId == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'currentOfferDriverId', 'offerExpiresAt', 'offeredDriverIds', 'updatedAt']) &&
+              incoming().status in ['searching', 'offered', 'cancelled']) ||
+            // Action: Offered Driver accepts ride
+            (existing().status == 'offered' &&
+              existing().currentOfferDriverId == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'driverId', 'driverName', 'driverPhone', 'driverMomo',
+                'driverVehicleType', 'driverCar', 'driverPlate', 'driverPhoto', 'currentOfferDriverId', 'updatedAt'
+              ]) &&
+              incoming().status == 'accepted' &&
+              incoming().driverId == request.auth.uid) ||
+            // Action: Offered Driver rejects ride
+            (existing().status == 'offered' &&
+              existing().currentOfferDriverId == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'currentOfferDriverId', 'offeredDriverIds', 'updatedAt']) &&
+              incoming().status == 'searching') ||
+            // Action: Assigned Driver advances trip status (can start trip directly or mark arriving/completed)
+            (existing().driverId == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'pickedUpAt', 'paymentMethod', 'paidMarkedByDriver', 'updatedAt']) &&
+              incoming().status in ['arriving', 'in_progress', 'completed'])
+          )) ||
+          // Action: Driver marks direct cash/MoMo payment received after trip completion
+          (existing().status == 'completed' &&
+            existing().driverId == request.auth.uid &&
+            existing().paidMarkedByDriver == false &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['paymentMethod', 'paidMarkedByDriver', 'updatedAt']) &&
+            incoming().paidMarkedByDriver == true &&
+            incoming().paymentMethod in ['cash', 'momo']) ||
+          // Action: Customer submits 1-5 star rating once after trip completion
+          (existing().status == 'completed' &&
+            existing().customerId == request.auth.uid &&
+            existing().rating == 0 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'ratingComment', 'updatedAt']) &&
+            incoming().rating >= 1 && incoming().rating <= 5)
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /subscriptions/{subscriptionId} {
+      allow get: if isSignedIn() && (resource.data.driverId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.driverId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() && isValidId(subscriptionId) &&
+        isValidSubscription(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          (isAdmin() && (
+            (incoming().status in ['pending', 'code_issued'] &&
+              incoming().startDate == 0 &&
+              incoming().endDate == 0) ||
+            (incoming().status == 'active' &&
+              incoming().startDate > 0 &&
+              incoming().endDate > incoming().startDate)
+          )) ||
+          (incoming().driverId == request.auth.uid &&
+            incoming().status == 'pending' &&
+            incoming().startDate == 0 &&
+            incoming().endDate == 0 &&
+            incoming().approvedByAdmin == '' &&
+            (!('receiptCode' in incoming().keys()) || incoming().receiptCode == ''))
+        );
+      allow update: if isVerifiedUser() && isValidId(subscriptionId) &&
+        isValidSubscription(incoming()) &&
+        incoming().driverId == existing().driverId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          // Action: Redeem receipt code to activate subscription
+          (existing().driverId == request.auth.uid &&
+            existing().status == 'code_issued' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'receiptCode', 'startDate', 'endDate', 'updatedAt']) &&
+            incoming().status == 'active' &&
+            isValidReceiptCodeId(incoming().receiptCode) &&
+            incoming().startDate > 0 &&
+            incoming().endDate > request.time.toMillis() &&
+            incoming().endDate > incoming().startDate &&
+            (incoming().endDate - incoming().startDate) <= 2678400000 &&
+            exists(/databases/$(database)/documents/subscription_receipts/$(incoming().receiptCode)) &&
+            get(/databases/$(database)/documents/subscription_receipts/$(incoming().receiptCode)).data.subscriptionId == subscriptionId &&
+            get(/databases/$(database)/documents/subscription_receipts/$(incoming().receiptCode)).data.driverId == request.auth.uid &&
+            getAfter(/databases/$(database)/documents/subscription_receipts/$(incoming().receiptCode)).data.status == 'redeemed') ||
+          // Action: Auto-expire active subscription once endDate has passed
+          (existing().driverId == request.auth.uid &&
+            existing().status == 'active' &&
+            existing().endDate <= request.time.toMillis() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+            incoming().status == 'expired')
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /admin_subscription_codes/{codeId} {
+      allow get, list: if isMainAdmin();
+      allow create: if isVerifiedUser() && isValidId(codeId) &&
+        isValidAdminSubCode(incoming()) &&
+        incoming().subscriptionId == codeId &&
+        incoming().recipientEmail == 'bexpressnakonde@gmail.com' &&
+        incoming().verified == false &&
+        incoming().verifiedAt == 0 &&
+        incoming().createdAt == request.time && (
+          isMainAdmin() ||
+          incoming().driverId == request.auth.uid
+        );
+      allow update, delete: if isMainAdmin();
+    }
+
+    match /subscription_receipts/{code} {
+      allow get: if isSignedIn() && (
+        resource == null ||
+        resource.data.driverId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidReceiptCodeId(code) &&
+        isValidSubscriptionReceipt(incoming()) &&
+        incoming().code == code &&
+        incoming().status == 'issued' &&
+        incoming().redeemedAt == 0 &&
+        incoming().createdAt == request.time;
+      allow update: if isVerifiedUser() && isValidReceiptCodeId(code) &&
+        isValidSubscriptionReceipt(incoming()) &&
+        incoming().code == existing().code &&
+        incoming().subscriptionId == existing().subscriptionId &&
+        incoming().driverId == existing().driverId &&
+        incoming().createdAt == existing().createdAt && (
+          isAdmin() ||
+          (existing().driverId == request.auth.uid &&
+            existing().status == 'issued' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'redeemedAt']) &&
+            incoming().status == 'redeemed' &&
+            incoming().redeemedAt > 0)
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /settings/{settingId} {
+      allow get: if settingId in ['pricing', 'app_config'];
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && (
+        (settingId == 'pricing' && isValidSettings(incoming())) ||
+        (settingId == 'app_config' && isValidAppConfig(incoming()))
+      ) && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+  }
+}
