@@ -11,6 +11,7 @@ import truckPickupImg from '../assets/images/truck_pickup_1797531735494.jpg';
 import type {
   AppConfig,
   DriverPublic,
+  HomepageAdvert,
   LatLngLiteral,
   NakondePlace,
   PaymentMode,
@@ -245,7 +246,7 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   introButtonText: 'Enter B-Express Nakonde',
   homeTitle: 'Your Nakonde Ride & Cargo Mobility Hub',
   homeSubtitle:
-    'Book nearest motorbikes, taxi cars, or cargo ride trucks, track live routes on Google Maps, or partner as a driver or promo creator.',
+    'Book nearest motorbikes, taxi cars, or cargo ride trucks, navigate live routes on the Classic Nakonde Map, or partner as a driver or promo creator.',
   promoBannerEnabled: true,
   promoBannerTitle: 'Nakonde Launch Promo',
   promoBannerText:
@@ -740,6 +741,96 @@ export const NAKONDE_PLACES: NakondePlace[] = [
     zone: 'town',
     description: 'Local Zambian & East African eateries in town',
   },
+  {
+    id: 'katozi-area',
+    name: 'Katozi',
+    category: 'Market & Shops',
+    lat: -9.3545,
+    lng: 32.7582,
+    zone: 'suburb',
+    description: 'Katozi local trading area & residential neighborhood south-west of town',
+  },
+  {
+    id: 'ntindi-area',
+    name: 'Ntindi',
+    category: 'Market & Shops',
+    lat: -9.3492,
+    lng: 32.7815,
+    zone: 'suburb',
+    description: 'Ntindi community area, local shops & feeder road east of Nakonde Town',
+  },
+  {
+    id: 'wulondo-checkpoint',
+    name: 'Wulondo Checkpoint',
+    category: 'Border & Gov',
+    lat: -9.3658,
+    lng: 32.7536,
+    zone: 'suburb',
+    description: 'Wulondo highway checkpoint & transport stop along Great North Road (T2)',
+  },
+  {
+    id: 'ikawa-area',
+    name: 'Ikawa',
+    category: 'Market & Shops',
+    lat: -9.3735,
+    lng: 32.7640,
+    zone: 'suburb',
+    description: 'Ikawa settlement & market turnoff along the southern approach to Nakonde',
+  },
+  {
+    id: 'mwenzo-mission',
+    name: 'Mwenzo',
+    category: 'Schools',
+    lat: -9.3365,
+    lng: 32.7895,
+    zone: 'suburb',
+    description: 'Mwenzo Mission, schools & community clinic east of Nakonde',
+  },
+  {
+    id: 'waitwika-area',
+    name: 'Waitwika',
+    category: 'Market & Shops',
+    lat: -9.3610,
+    lng: 32.7755,
+    zone: 'suburb',
+    description: 'Waitwika local village & farm produce road south-east of Nakonde',
+  },
+  {
+    id: 'tazara-nakonde-station',
+    name: 'TAZARA Nakonde Station',
+    category: 'Transport',
+    lat: -9.3376,
+    lng: 32.7584,
+    zone: 'town',
+    description: 'Tanzania-Zambia Railway Authority passenger & freight station',
+  },
+  {
+    id: 'tunduma-town-center',
+    name: 'Tunduma Town Center',
+    category: 'Border & Gov',
+    lat: -9.3132,
+    lng: 32.7810,
+    zone: 'tunduma',
+    description: 'Neighboring Tanzanian border town market & commercial hub',
+  },
+  {
+    id: 'old-nakonde-compound',
+    name: 'Old Nakonde Compound',
+    category: 'Market & Shops',
+    lat: -9.3460,
+    lng: 32.7615,
+    zone: 'town',
+    description: 'Established residential neighborhood & neighborhood shops',
+  },
+  {
+    id: 'new-town-nakonde',
+    name: 'New Town Residential',
+    category: 'Lodges',
+    lat: -9.3442,
+    lng: 32.7748,
+    zone: 'town',
+    description: 'Quiet lodges, guesthouses & residential plots east of Market',
+  },
 ];
 
 export function isInsideNakondeBounds(lat: number, lng: number): boolean {
@@ -1149,3 +1240,248 @@ export async function compressImageToDataUrl(
     reader.readAsDataURL(file);
   });
 }
+
+/**
+ * Strictly validates an untrusted external URL so only safe http:// or https://
+ * destinations are accepted (blocks javascript:, data:, vbscript:, file:, etc.).
+ */
+export function sanitizeSafeHttpUrl(raw: string | undefined | null): string | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed.length > 300) return null;
+  if (/[\s<>'"]/.test(trimmed)) return null;
+
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed);
+  const candidate = hasScheme
+    ? trimmed
+    : trimmed.includes('.')
+      ? `https://${trimmed}`
+      : '';
+  if (!candidate) return null;
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    if (!parsed.hostname || !parsed.hostname.includes('.')) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves a safe clickable social media profile link from an explicit link or handle.
+ */
+export function resolveSocialProfileUrl(
+  platform: string | undefined,
+  handle: string | undefined,
+  explicitLink?: string | undefined
+): string | null {
+  const direct = sanitizeSafeHttpUrl(explicitLink);
+  if (direct) return direct;
+
+  const handleAsUrl = sanitizeSafeHttpUrl(handle);
+  if (handleAsUrl) return handleAsUrl;
+
+  const cleanHandle = (handle || '').trim().replace(/^@+/, '').replace(/\s+/g, '');
+  if (!cleanHandle || cleanHandle.length < 2) return null;
+  const encoded = encodeURIComponent(cleanHandle);
+  const plat = (platform || '').toLowerCase();
+  if (plat.includes('tiktok')) return `https://www.tiktok.com/@${encoded}`;
+  if (plat.includes('instagram')) return `https://www.instagram.com/${encoded}`;
+  if (plat.includes('facebook')) return `https://www.facebook.com/${encoded}`;
+  if (plat.includes('youtube')) return `https://www.youtube.com/@${encoded}`;
+  return null;
+}
+
+/**
+ * Formats actual or estimated ride duration for Admin Rides & Pickups ledger.
+ */
+export function formatRideDurationLabel(
+  ride: Pick<RideRecord, 'status' | 'pickedUpAt' | 'completedAt' | 'durationMins'>,
+  nowMs: number
+): { primary: string; secondary?: string } {
+  const est = Math.max(1, Math.round(ride.durationMins || 0));
+  if (ride.pickedUpAt && ride.pickedUpAt > 0) {
+    if (ride.completedAt && ride.completedAt > ride.pickedUpAt) {
+      const elapsedSec = Math.max(1, Math.round((ride.completedAt - ride.pickedUpAt) / 1000));
+      const mins = Math.floor(elapsedSec / 60);
+      const secs = elapsedSec % 60;
+      const primary = mins >= 1 ? `${mins} min${secs >= 15 ? ` ${secs}s` : ''}` : `${secs} sec`;
+      return { primary, secondary: `Est. ${est} min` };
+    }
+    if (ride.status === 'in_progress') {
+      const elapsedMins = Math.max(1, Math.round((nowMs - ride.pickedUpAt) / 60000));
+      return { primary: `${elapsedMins} min (live)`, secondary: `Est. ${est} min` };
+    }
+  }
+  return {
+    primary: `${est} min`,
+    secondary: ride.status === 'completed' ? 'Route duration' : 'Estimated',
+  };
+}
+
+/**
+ * Validates an advert photo URL (either safe https:// URL or compressed data:image/* payload).
+ */
+export function sanitizeAdvertPhotoUrl(raw: string | undefined | null): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('data:image/')) {
+    return trimmed.length <= 210000 ? trimmed : '';
+  }
+  return sanitizeSafeHttpUrl(trimmed) || '';
+}
+
+/**
+ * Validates an advert short video URL (either safe https:// URL or short base64 data:video/* clip).
+ */
+export function sanitizeAdvertVideoUrl(raw: string | undefined | null): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('data:video/')) {
+    return trimmed.length <= 580000 ? trimmed : '';
+  }
+  return sanitizeSafeHttpUrl(trimmed) || '';
+}
+
+/**
+ * Extracts an embeddable YouTube Shorts / YouTube URL if the admin pasted a YouTube link.
+ */
+export function getYouTubeEmbedUrl(url: string): string | null {
+  const safe = sanitizeSafeHttpUrl(url);
+  if (!safe) return null;
+  try {
+    const parsed = new URL(safe);
+    const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+    let videoId = '';
+    if (host === 'youtu.be') {
+      videoId = parsed.pathname.slice(1).split('/')[0];
+    } else if (host === 'youtube.com' || host === 'm.youtube.com') {
+      if (parsed.pathname.startsWith('/shorts/')) {
+        videoId = parsed.pathname.split('/')[2] || '';
+      } else if (parsed.pathname.startsWith('/embed/')) {
+        videoId = parsed.pathname.split('/')[2] || '';
+      } else {
+        videoId = parsed.searchParams.get('v') || '';
+      }
+    }
+    if (!videoId || !/^[a-zA-Z0-9_-]{6,20}$/.test(videoId)) return null;
+    return `https://www.youtube.com/embed/${videoId}?autoplay=0&mute=1&rel=0&modestbranding=1`;
+  } catch {
+    return null;
+  }
+}
+
+export const DEFAULT_ADVERT_WEEKLY_FEE_ZMW = 150;
+export const DEFAULT_ADVERT_MONTHLY_FEE_ZMW = 450;
+
+/**
+ * Automatically detects the percentage removed between a former price and a new price.
+ * Returns a positive rounded integer percentage (e.g., 5 for "5% FREE", 10 for "10% FREE"),
+ * or null when prices are missing or no reduction occurred.
+ */
+export function calculateAdvertPercentFree(
+  formerPriceZmw?: number,
+  newPriceZmw?: number
+): number | null {
+  if (
+    typeof formerPriceZmw !== 'number' ||
+    typeof newPriceZmw !== 'number' ||
+    !Number.isFinite(formerPriceZmw) ||
+    !Number.isFinite(newPriceZmw) ||
+    formerPriceZmw <= 0 ||
+    newPriceZmw < 0 ||
+    newPriceZmw >= formerPriceZmw
+  ) {
+    return null;
+  }
+  const rawPct = ((formerPriceZmw - newPriceZmw) / formerPriceZmw) * 100;
+  const rounded = Math.round(rawPct);
+  if (rounded <= 0) return rawPct > 0 ? 1 : null;
+  return Math.min(100, rounded);
+}
+
+/**
+ * Built-in local Nakonde advert examples used only to ensure the Home Promotions
+ * showcase always rotates a minimum of 3 automated local adverts before Admin adds 3+ custom adverts.
+ */
+export function getDefaultHomepageAdverts(): HomepageAdvert[] {
+  const now = Date.now();
+  return [
+    {
+      id: 'default-local-advert-1',
+      title: 'Nakonde Town Grocery & Maize Wholesale Combo',
+      category: 'seller_advert',
+      priceOrOffer: 'K450',
+      formerPriceZmw: 500,
+      newPriceZmw: 450,
+      sellerName: 'Nakonde Central Traders',
+      contactPhone: '',
+      locationLabel: 'Nakonde Main Market · Town Center',
+      details:
+        'Fresh wholesale 50kg mealie meal, cooking oil, and sugar bundle available daily at Nakonde Main Market.',
+      photoUrl: carComfortImg,
+      videoUrl: '',
+      ctaLabel: '',
+      ctaUrl: '',
+      subscriptionPlan: 'monthly',
+      subscriptionFeeZmw: 0,
+      startDate: now,
+      endDate: now + THIRTY_DAYS_MS,
+      status: 'active',
+      createdBy: MAIN_ADMIN_EMAIL,
+    },
+    {
+      id: 'default-local-advert-2',
+      title: 'Hardware, Cement & Building Materials Deal',
+      category: 'seller_advert',
+      priceOrOffer: 'K1,900',
+      formerPriceZmw: 2000,
+      newPriceZmw: 1900,
+      sellerName: 'Border Road Hardware Supply',
+      contactPhone: '',
+      locationLabel: 'Great North Road · Katozi Junction',
+      details:
+        'Quality cement bags, roofing sheets, and timber stock on promotion for builders across Nakonde.',
+      photoUrl: truckCanterImg,
+      videoUrl: '',
+      ctaLabel: '',
+      ctaUrl: '',
+      subscriptionPlan: 'monthly',
+      subscriptionFeeZmw: 0,
+      startDate: now,
+      endDate: now + THIRTY_DAYS_MS,
+      status: 'active',
+      createdBy: MAIN_ADMIN_EMAIL,
+    },
+    {
+      id: 'default-local-advert-3',
+      title: 'Smartphones, Solar Kits & Electronics Sale',
+      category: 'seller_advert',
+      priceOrOffer: 'K1,275',
+      formerPriceZmw: 1500,
+      newPriceZmw: 1275,
+      sellerName: 'Ntindi Tech & Solar Shop',
+      contactPhone: '',
+      locationLabel: 'Nakonde Bus Station · Border Plaza',
+      details:
+        'Solar home lighting kits, power banks, and brand-new smartphones on local promotional discount in Nakonde.',
+      photoUrl: motoExpressImg,
+      videoUrl: '',
+      ctaLabel: '',
+      ctaUrl: '',
+      subscriptionPlan: 'weekly',
+      subscriptionFeeZmw: 0,
+      startDate: now,
+      endDate: now + SEVEN_DAYS_MS,
+      status: 'active',
+      createdBy: MAIN_ADMIN_EMAIL,
+    },
+  ];
+}
+
+

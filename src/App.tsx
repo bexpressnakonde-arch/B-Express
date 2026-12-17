@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { APIProvider } from '@vis.gl/react-google-maps';
 import {
   onAuthStateChanged,
   signInWithPopup,
@@ -28,12 +27,11 @@ import type {
   AppConfig,
   AppPage,
   DriverPublic,
+  HomepageAdvert,
   LatLngLiteral,
   PricingSettings,
   RideCategory,
 } from './types';
-
-const GOOGLE_MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
 
 function AppContent() {
   const [page, setPage] = useState<AppPage>('intro');
@@ -44,18 +42,36 @@ function AppContent() {
   const [pricing, setPricing] = useState<PricingSettings>(DEFAULT_PRICING);
   const [appConfig, setAppConfig] = useState<AppConfig>(DEFAULT_APP_CONFIG);
   const [onlineDrivers, setOnlineDrivers] = useState<DriverPublic[]>([]);
+  const [homepageAdverts, setHomepageAdverts] = useState<HomepageAdvert[]>([]);
   const [homeLocation, setHomeLocation] = useState<LatLngLiteral | null>(null);
   const [homeGpsStatus, setHomeGpsStatus] = useState<'scanning' | 'active' | 'outside_nakonde' | 'off'>('off');
   const homeWatchIdRef = useRef<number | null>(null);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [quotaExceeded, setQuotaExceeded] = useState(false);
 
-  // Listen for Google Maps quota exceeded event (Case A Demo Key)
+  // Live active Homepage Adverts & Promotions (publicly readable on Home page only)
   useEffect(() => {
-    const onQuota = () => setQuotaExceeded(true);
-    window.addEventListener('gmp-quota-exceeded', onQuota);
-    return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
+    const q = query(
+      collection(db, 'homepage_adverts'),
+      where('status', '==', 'active'),
+      limit(30)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<HomepageAdvert, 'id'>),
+          }))
+          .sort((a, b) => (b.startDate || 0) - (a.startDate || 0));
+        setHomepageAdverts(list);
+      },
+      () => {
+        // Keep default fallback promos if collection not yet populated
+      }
+    );
+    return unsub;
   }, []);
 
   // Auth readiness gate
@@ -239,24 +255,6 @@ function AppContent() {
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-white text-slate-900">
-      {/* Case A Demo Quota Top Banner */}
-      {quotaExceeded && (
-        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm shrink-0">
-          <span>
-            Google Maps Platform quota reached. If you are the app owner, visit{' '}
-            <a
-              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline font-semibold text-amber-950 hover:text-amber-800"
-            >
-              maps developer site
-            </a>{' '}
-            for instructions to update your account.
-          </span>
-        </div>
-      )}
-
       {/* Classic Blue & White 3-Zone Top Bar (hidden during full-screen Intro) */}
       {page !== 'intro' && (
         <header className="h-14 px-3 sm:px-6 border-b border-blue-100 bg-white flex items-center justify-between gap-2 sm:gap-6 shrink-0 z-30">
@@ -363,6 +361,7 @@ function AppContent() {
             config={appConfig}
             pricing={pricing}
             onlineDrivers={onlineDrivers}
+            homepageAdverts={homepageAdverts}
             userLocation={homeLocation}
             gpsStatus={homeGpsStatus}
             onRequestPhoneGps={startPhoneGpsWatch}
@@ -465,13 +464,7 @@ function AppContent() {
 export default function App() {
   return (
     <ErrorBoundary>
-      {GOOGLE_MAPS_API_KEY.trim() ? (
-        <APIProvider apiKey={GOOGLE_MAPS_API_KEY} language="en" region="ZM">
-          <AppContent />
-        </APIProvider>
-      ) : (
-        <AppContent />
-      )}
+      <AppContent />
     </ErrorBoundary>
   );
 }

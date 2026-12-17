@@ -5,6 +5,9 @@ import {
   collection,
   deleteDoc,
   doc,
+  getCountFromServer,
+  getDoc,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
@@ -12,15 +15,24 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import {
   Ban,
   Check,
+  Clock,
+  ExternalLink,
   Mail,
+  MapPin,
   PauseCircle,
   Pencil,
+  Plus,
+  Search,
+  ShieldCheck,
   Trash2,
+  UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import { RealIcon, type RealIconName } from './RealIcon';
@@ -36,6 +48,7 @@ import {
   calculateApproxPromoPayout,
   calculateNakondeFare,
   computeWeeklyDriverRankings,
+  formatRideDurationLabel,
   formatSubscriptionCountdown,
   formatVehicleTypeLabel,
   getSubscriptionAmountZmw,
@@ -43,14 +56,18 @@ import {
   isInsideNakondeBounds,
   isPeakHourActive,
   isSubscriptionCurrentlyActive,
+  resolveSocialProfileUrl,
+  sanitizePromoCode,
 } from '../data/nakondePlaces';
 import { OperationType, db, handleFirestoreError } from '../firebase';
 import type {
   AdminAlert,
+  AdminUser,
   AppConfig,
   CustomerProfile,
   DriverProfile,
   DriverPublic,
+  HomepageAdvert,
   PricingSettings,
   PromoCodeRecord,
   RideRecord,
@@ -58,6 +75,7 @@ import type {
   SubscriptionRecord,
   VehicleType,
 } from '../types';
+import { AdminAdvertsPanel } from './AdminAdvertsPanel';
 import { NakondeMap } from './NakondeMap';
 import { SubscriptionCalendar } from './SubscriptionCalendar';
 
@@ -73,6 +91,7 @@ type AdminSection =
   | 'overview'
   | 'subscriptions'
   | 'drivers'
+  | 'adverts'
   | 'promos'
   | 'rides'
   | 'rankings'
@@ -83,7 +102,10 @@ type AdminSection =
 
 export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }: AdminViewProps) {
   const [checkingAuth, setCheckingAuth] = useState(true);
-  const [isAuthorized, setIsAuthorized] = useState(false);
+  const [adminRole, setAdminRole] = useState<'none' | 'sub_admin' | 'top_admin'>('none');
+  const isTopAdmin = adminRole === 'top_admin';
+  const isSubAdmin = adminRole === 'sub_admin';
+  const isAuthorized = isTopAdmin || isSubAdmin;
   const [section, setSection] = useState<AdminSection>('overview');
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -92,11 +114,59 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
   const [drivers, setDrivers] = useState<DriverProfile[]>([]);
   const [rides, setRides] = useState<RideRecord[]>([]);
   const [subscriptions, setSubscriptions] = useState<SubscriptionRecord[]>([]);
-  const [promoCodes, setPromoCodes] = useState<PromoCodeRecord[]>([]);
+  const [pendingPromoCodes, setPendingPromoCodes] = useState<PromoCodeRecord[]>([]);
+  const [recentPromoCodes, setRecentPromoCodes] = useState<PromoCodeRecord[]>([]);
+  const [searchedPromoCodes, setSearchedPromoCodes] = useState<PromoCodeRecord[]>([]);
+  const [promoFetchLimit, setPromoFetchLimit] = useState(200);
+  const [totalPromoCount, setTotalPromoCount] = useState<number | null>(null);
+  const [promoFilter, setPromoFilter] = useState<'all' | 'pending' | 'active' | 'paused' | 'rejected'>('all');
+  const [promoSearch, setPromoSearch] = useState('');
+  const [searchingPromoDb, setSearchingPromoDb] = useState(false);
+  const [showQuickCreatePromo, setShowQuickCreatePromo] = useState(false);
+  const [quickPromoCode, setQuickPromoCode] = useState('');
+  const [quickPromoName, setQuickPromoName] = useState('');
+  const [quickPromoPhone, setQuickPromoPhone] = useState('');
+  const [quickPromoMomo, setQuickPromoMomo] = useState('');
+  const [quickPromoDiscount, setQuickPromoDiscount] = useState<number>(
+    appConfig.defaultPromoDiscountPercent || 10
+  );
+  const [quickPromoCommission, setQuickPromoCommission] = useState<number>(
+    appConfig.defaultPromoCommissionZmw || 5
+  );
+  const [creatingQuickPromo, setCreatingQuickPromo] = useState(false);
   const [adminAlerts, setAdminAlerts] = useState<AdminAlert[]>([]);
+  const [subAdmins, setSubAdmins] = useState<AdminUser[]>([]);
+  const [homepageAdverts, setHomepageAdverts] = useState<HomepageAdvert[]>([]);
+
+  // Merge pending approvals (instant real-time), paginated recent promos, and direct search hits — pending always pinned on top
+  const promoCodes = useMemo(() => {
+    const map = new Map<string, PromoCodeRecord>();
+    for (const p of searchedPromoCodes) map.set(p.id, p);
+    for (const p of recentPromoCodes) map.set(p.id, p);
+    for (const p of pendingPromoCodes) map.set(p.id, p);
+    const merged = Array.from(map.values());
+    const getTsMs = (ts: unknown): number => {
+      if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+      if (ts && typeof ts === 'object') {
+        const maybe = ts as { toMillis?: () => number; seconds?: number };
+        if (typeof maybe.toMillis === 'function') return maybe.toMillis();
+        if (typeof maybe.seconds === 'number') return maybe.seconds * 1000;
+      }
+      return Number.MAX_SAFE_INTEGER;
+    };
+    merged.sort((a, b) => {
+      const aPending = a.status === 'pending' ? 0 : 1;
+      const bPending = b.status === 'pending' ? 0 : 1;
+      if (aPending !== bPending) return aPending - bPending;
+      return getTsMs(b.createdAt) - getTsMs(a.createdAt);
+    });
+    return merged;
+  }, [pendingPromoCodes, recentPromoCodes, searchedPromoCodes]);
 
   // UI Helpers
   const [subFilter, setSubFilter] = useState<'pending' | 'active' | 'expired'>('pending');
+  const [driverFilter, setDriverFilter] = useState<'all' | 'active' | 'pending' | 'expired'>('all');
+  const [rideFilter, setRideFilter] = useState<'all' | 'active' | 'completed' | 'cancelled'>('all');
   const [activationFlow, setActivationFlow] = useState<
     Record<string, { open?: boolean; plan?: SubscriptionPlan }>
   >({});
@@ -105,15 +175,50 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [adminActionMsg, setAdminActionMsg] = useState<string | null>(null);
   const [promoEdits, setPromoEdits] = useState<
-    Record<string, { discount: number; commission: number; momoNumber: string; payoutInput?: string }>
+    Record<
+      string,
+      { code: string; discount: number; commission: number; momoNumber: string; payoutInput?: string }
+    >
   >({});
+  const [confirmDeletePromoId, setConfirmDeletePromoId] = useState<string | null>(null);
+  const [confirmDeleteSubId, setConfirmDeleteSubId] = useState<string | null>(null);
+  const [deletingSubId, setDeletingSubId] = useState<string | null>(null);
+  const [confirmDeleteAllExpiredSubs, setConfirmDeleteAllExpiredSubs] = useState(false);
+  const [deletingExpiredSubsBatch, setDeletingExpiredSubsBatch] = useState(false);
+  const [confirmDeleteDriverId, setConfirmDeleteDriverId] = useState<string | null>(null);
+  const [deletingDriverId, setDeletingDriverId] = useState<string | null>(null);
+  const [confirmDeleteCustomerUid, setConfirmDeleteCustomerUid] = useState<string | null>(null);
+  const [deletingCustomerUid, setDeletingCustomerUid] = useState<string | null>(null);
+  const [customerLoginSearch, setCustomerLoginSearch] = useState('');
+  const [confirmDeleteAlertId, setConfirmDeleteAlertId] = useState<string | null>(null);
+  const [confirmClearAllAlerts, setConfirmClearAllAlerts] = useState(false);
+  const [clearingAllAlerts, setClearingAllAlerts] = useState(false);
+  const [confirmDeleteRideId, setConfirmDeleteRideId] = useState<string | null>(null);
+  const [confirmDeleteAllCancelled, setConfirmDeleteAllCancelled] = useState(false);
+  const [deletingCancelledBatch, setDeletingCancelledBatch] = useState(false);
   const [editingRideId, setEditingRideId] = useState<string | null>(null);
   const [rideEditDraft, setRideEditDraft] = useState<{
     distanceKm: number;
     priceZmw: number;
     promoDiscountZmw: number;
     promoCommissionZmw: number;
-  }>({ distanceKm: 0, priceZmw: 0, promoDiscountZmw: 0, promoCommissionZmw: 0 });
+    endedLocationName: string;
+  }>({
+    distanceKm: 0,
+    priceZmw: 0,
+    promoDiscountZmw: 0,
+    promoCommissionZmw: 0,
+    endedLocationName: '',
+  });
+
+  // Sub-Admin management & Access Request state
+  const [newSubAdminEmail, setNewSubAdminEmail] = useState('');
+  const [newSubAdminName, setNewSubAdminName] = useState('');
+  const [savingSubAdmin, setSavingSubAdmin] = useState(false);
+  const [confirmRemoveSubAdminEmail, setConfirmRemoveSubAdminEmail] = useState<string | null>(null);
+  const [adminReqNote, setAdminReqNote] = useState('');
+  const [adminReqSent, setAdminReqSent] = useState(false);
+  const [sendingAdminReq, setSendingAdminReq] = useState(false);
 
   // Pricing & App Controls Form State
   const [priceDraft, setPriceDraft] = useState<PricingSettings>(pricing);
@@ -137,7 +242,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
     return () => window.clearInterval(t);
   }, []);
 
-  // Verify admin authorization & send notification to /admin_alerts if rejected
+  // Verify Top Admin (sole) or Sub-Admin (subscriptions-only) & log unauthorized attempts to /admin_alerts
   useEffect(() => {
     let cancelled = false;
     const logUnauthorizedAttempt = async (rejectedUser: User) => {
@@ -152,6 +257,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
           name: rejectedUser.displayName || 'Unauthorized User',
           photoUrl: rejectedUser.photoURL || '',
           reason: 'Rejected unauthorized login attempt to B-Express Admin Panel',
+          alertType: 'unauthorized_attempt',
           read: false,
           createdAt: serverTimestamp(),
         });
@@ -160,53 +266,61 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
       }
     };
 
-    const verify = () => {
+    const verify = async () => {
       if (!user || !user.email) {
-        setIsAuthorized(false);
-        setCheckingAuth(false);
+        if (!cancelled) {
+          setAdminRole('none');
+          setCheckingAuth(false);
+        }
         return;
       }
-      const emailLower = user.email.toLowerCase();
-      const ok = emailLower === MAIN_ADMIN_EMAIL.toLowerCase() && user.emailVerified;
-      setIsAuthorized(ok);
-      setCheckingAuth(false);
-      if (!ok) {
+      setCheckingAuth(true);
+      const emailLower = user.email.trim().toLowerCase();
+      if (emailLower === MAIN_ADMIN_EMAIL.toLowerCase() && user.emailVerified) {
+        if (!cancelled) {
+          setAdminRole('top_admin');
+          setCheckingAuth(false);
+        }
+        return;
+      }
+
+      if (user.emailVerified) {
+        try {
+          const snap = await getDoc(doc(db, 'admins', emailLower));
+          if (!cancelled && snap.exists()) {
+            const data = snap.data() as AdminUser;
+            if (data.role === 'sub_admin') {
+              setAdminRole('sub_admin');
+              setSection('subscriptions');
+              setCheckingAuth(false);
+              return;
+            }
+          }
+        } catch {
+          // Fall through to unauthorized
+        }
+      }
+
+      if (!cancelled) {
+        setAdminRole('none');
+        setCheckingAuth(false);
         void logUnauthorizedAttempt(user);
       }
     };
-    verify();
+    void verify();
     return () => {
       cancelled = true;
-      void cancelled;
     };
   }, [user]);
 
-  // Live listeners when authorized (sole Admin: bexpressnakonde@gmail.com)
+  // Live listeners scoped strictly to role (Sub-Admin only loads Subscriptions & Drivers)
   useEffect(() => {
     if (!isAuthorized) return;
-
-    const unsubCustomers = onSnapshot(
-      query(collection(db, 'users_customers'), limit(100)),
-      (snap) => setCustomers(snap.docs.map((d) => d.data() as CustomerProfile)),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'users_customers')
-    );
 
     const unsubDrivers = onSnapshot(
       query(collection(db, 'drivers'), limit(100)),
       (snap) => setDrivers(snap.docs.map((d) => d.data() as DriverProfile)),
       (err) => handleFirestoreError(err, OperationType.LIST, 'drivers')
-    );
-
-    const unsubRides = onSnapshot(
-      query(collection(db, 'rides'), orderBy('createdAt', 'desc'), limit(100)),
-      (snap) =>
-        setRides(
-          snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<RideRecord, 'id'>),
-          }))
-        ),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'rides')
     );
 
     const unsubSubs = onSnapshot(
@@ -221,10 +335,36 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
       (err) => handleFirestoreError(err, OperationType.LIST, 'subscriptions')
     );
 
-    const unsubPromos = onSnapshot(
-      query(collection(db, 'promo_codes'), orderBy('createdAt', 'desc'), limit(100)),
+    if (!isTopAdmin) {
+      return () => {
+        unsubDrivers();
+        unsubSubs();
+      };
+    }
+
+    const unsubCustomers = onSnapshot(
+      query(collection(db, 'users_customers'), limit(100)),
+      (snap) => setCustomers(snap.docs.map((d) => d.data() as CustomerProfile)),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'users_customers')
+    );
+
+    const unsubRides = onSnapshot(
+      query(collection(db, 'rides'), orderBy('createdAt', 'desc'), limit(100)),
       (snap) =>
-        setPromoCodes(
+        setRides(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<RideRecord, 'id'>),
+          }))
+        ),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'rides')
+    );
+
+    // Dedicated instant listener for PENDING promo approvals (no orderBy/composite-index delay, never capped by older approved codes)
+    const unsubPendingPromos = onSnapshot(
+      query(collection(db, 'promo_codes'), where('status', '==', 'pending'), limit(500)),
+      (snap) =>
+        setPendingPromoCodes(
           snap.docs.map((d) => ({
             id: d.id,
             ...(d.data() as Omit<PromoCodeRecord, 'id'>),
@@ -245,15 +385,61 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
       (err) => handleFirestoreError(err, OperationType.LIST, 'admin_alerts')
     );
 
+    const unsubAdmins = onSnapshot(
+      query(collection(db, 'admins'), limit(50)),
+      (snap) =>
+        setSubAdmins(
+          snap.docs
+            .map((d) => d.data() as AdminUser)
+            .filter((a) => a.role === 'sub_admin')
+        ),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'admins')
+    );
+
+    const unsubAdverts = onSnapshot(
+      query(collection(db, 'homepage_adverts'), orderBy('createdAt', 'desc'), limit(60)),
+      (snap) =>
+        setHomepageAdverts(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<HomepageAdvert, 'id'>),
+          }))
+        ),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'homepage_adverts')
+    );
+
     return () => {
       unsubCustomers();
       unsubDrivers();
       unsubRides();
       unsubSubs();
-      unsubPromos();
+      unsubPendingPromos();
       unsubAlerts();
+      unsubAdmins();
+      unsubAdverts();
     };
-  }, [isAuthorized]);
+  }, [isAuthorized, isTopAdmin]);
+
+  // Expandable unlimited promo codes listener (starts at 200 and expands via Load More without re-subscribing other collections)
+  useEffect(() => {
+    if (!isAuthorized || !isTopAdmin) return;
+    const unsubRecentPromos = onSnapshot(
+      query(collection(db, 'promo_codes'), orderBy('createdAt', 'desc'), limit(promoFetchLimit)),
+      (snap) => {
+        setRecentPromoCodes(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<PromoCodeRecord, 'id'>),
+          }))
+        );
+        void getCountFromServer(collection(db, 'promo_codes'))
+          .then((countSnap) => setTotalPromoCount(countSnap.data().count))
+          .catch(() => {});
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'promo_codes')
+    );
+    return unsubRecentPromos;
+  }, [isAuthorized, isTopAdmin, promoFetchLimit]);
 
   // Automatic expiry & block sync for Weekly & Monthly plans
   useEffect(() => {
@@ -707,13 +893,40 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
     }
   };
 
-  // Promo Code Management: Approve/Activate, Save Edits, Pause, Reject, Record Cash/MoMo Payout
+  // Promo Code Management: Rename before approving, Approve/Activate, Save Edits, Pause, Reject, Delete
   const handlePromoStatus = async (
     promo: PromoCodeRecord,
     nextStatus: 'active' | 'paused' | 'rejected' | 'pending'
   ) => {
-    if (!user?.email) return;
+    if (!user?.email || !isTopAdmin) return;
     const edit = promoEdits[promo.id];
+    const nextCode = sanitizePromoCode(edit?.code ?? promo.code);
+    if (nextCode.length < 3 || nextCode.length > 24 || !/^[A-Z0-9_-]+$/.test(nextCode)) {
+      setAdminActionMsg(
+        'Promo code name must be 3–24 uppercase letters, numbers, underscores, or hyphens.'
+      );
+      return;
+    }
+    const duplicate = promoCodes.find((p) => p.id !== promo.id && p.code === nextCode);
+    if (duplicate) {
+      setAdminActionMsg(
+        `Promo code "${nextCode}" is already in use by ${duplicate.requesterName}. Choose a different code name.`
+      );
+      return;
+    }
+    if ((nextStatus === 'active' || nextStatus === 'paused') && nextCode !== promo.code) {
+      try {
+        const existingPub = await getDoc(doc(db, 'promo_codes_public', nextCode));
+        if (existingPub.exists()) {
+          setAdminActionMsg(
+            `Promo code "${nextCode}" is already active in the system. Choose a different code name.`
+          );
+          return;
+        }
+      } catch {
+        // Proceed to batch write
+      }
+    }
     const discountPercent = Math.max(0, Math.min(90, Number(edit?.discount ?? promo.discountPercent)));
     const commissionPerRideZmw = Math.max(0, Math.min(500, Number(edit?.commission ?? promo.commissionPerRideZmw)));
     const momoNumber = (edit?.momoNumber ?? promo.momoNumber).trim();
@@ -725,6 +938,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
     try {
       const batch = writeBatch(db);
       batch.update(doc(db, 'promo_codes', promo.id), {
+        code: nextCode,
         status: nextStatus,
         discountPercent,
         commissionPerRideZmw,
@@ -733,10 +947,14 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
         updatedAt: serverTimestamp(),
       });
 
-      const pubRef = doc(db, 'promo_codes_public', promo.code);
+      if (nextCode !== promo.code) {
+        batch.delete(doc(db, 'promo_codes_public', promo.code));
+      }
+
+      const pubRef = doc(db, 'promo_codes_public', nextCode);
       if (nextStatus === 'active' || nextStatus === 'paused') {
         batch.set(pubRef, {
-          code: promo.code,
+          code: nextCode,
           ownerUid: promo.requesterUid,
           discountPercent,
           commissionPerRideZmw,
@@ -748,11 +966,134 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
       }
 
       await batch.commit();
+      setPromoEdits((prev) => {
+        const next = { ...prev };
+        delete next[promo.id];
+        return next;
+      });
+      const renamedNote = nextCode !== promo.code ? ` (renamed from ${promo.code})` : '';
       setAdminActionMsg(
-        `Saved ${promo.code} (${discountPercent}% discount · K${commissionPerRideZmw}/ride · status: ${nextStatus.toUpperCase()}).`
+        `Saved ${nextCode}${renamedNote} (${discountPercent}% discount · K${commissionPerRideZmw}/ride · status: ${nextStatus.toUpperCase()}).`
       );
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `promo_codes/${promo.id}`);
+    }
+  };
+
+  const handleAdminCreatePromo = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!user?.email || !isTopAdmin) return;
+    const cleanCode = sanitizePromoCode(quickPromoCode);
+    const cleanName = quickPromoName.trim().slice(0, 100);
+    const cleanPhone = (quickPromoPhone.trim() || pricing.adminMomoNumber || ADMIN_CONTACT_PHONE).slice(0, 32);
+    const cleanMomo = (quickPromoMomo.trim() || cleanPhone).slice(0, 32);
+    const discountPercent = Math.max(0, Math.min(90, Math.round(Number(quickPromoDiscount) || 0)));
+    const commissionPerRideZmw = Math.max(0, Math.min(500, Math.round(Number(quickPromoCommission) || 0)));
+
+    if (cleanCode.length < 3 || cleanCode.length > 24 || !/^[A-Z0-9_-]+$/.test(cleanCode)) {
+      setAdminActionMsg('Promo code must be 3–24 uppercase letters, numbers, underscores, or hyphens.');
+      return;
+    }
+    if (cleanName.length < 2) {
+      setAdminActionMsg('Enter a promoter or campaign name (at least 2 characters).');
+      return;
+    }
+    if (cleanPhone.length < 6 || cleanMomo.length < 6) {
+      setAdminActionMsg('Enter valid phone and Mobile Money numbers (at least 6 characters).');
+      return;
+    }
+
+    setCreatingQuickPromo(true);
+    try {
+      const existingPub = await getDoc(doc(db, 'promo_codes_public', cleanCode));
+      if (existingPub.exists()) {
+        setAdminActionMsg(`Promo code "${cleanCode}" already exists. Choose a different code.`);
+        return;
+      }
+      const promoRef = doc(collection(db, 'promo_codes'));
+      const batch = writeBatch(db);
+      batch.set(promoRef, {
+        requesterUid: user.uid,
+        requesterName: cleanName,
+        requesterEmail: user.email,
+        requesterPhone: cleanPhone,
+        momoNumber: cleanMomo,
+        socialPlatform: 'B-Express Direct',
+        socialHandle: cleanName,
+        followersCount: 0,
+        code: cleanCode,
+        discountPercent,
+        commissionPerRideZmw,
+        paidOutZmw: 0,
+        status: 'active',
+        reviewedByAdmin: user.email,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'promo_codes_public', cleanCode), {
+        code: cleanCode,
+        ownerUid: user.uid,
+        discountPercent,
+        commissionPerRideZmw,
+        status: 'active',
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+      setQuickPromoCode('');
+      setQuickPromoName('');
+      setQuickPromoPhone('');
+      setQuickPromoMomo('');
+      setAdminActionMsg(
+        `Created and activated promo code ${cleanCode} (${discountPercent}% off · K${commissionPerRideZmw}/ride) immediately!`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'promo_codes');
+    } finally {
+      setCreatingQuickPromo(false);
+    }
+  };
+
+  const handleSearchPromoInDb = async () => {
+    const cleanCode = sanitizePromoCode(promoSearch);
+    if (cleanCode.length < 2) return;
+    setSearchingPromoDb(true);
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'promo_codes'), where('code', '==', cleanCode), limit(25))
+      );
+      const found = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<PromoCodeRecord, 'id'>),
+      }));
+      if (found.length > 0) {
+        setSearchedPromoCodes((prev) => {
+          const map = new Map(prev.map((p) => [p.id, p]));
+          for (const f of found) map.set(f.id, f);
+          return Array.from(map.values());
+        });
+        setAdminActionMsg(`Found ${found.length} matching promo code record for "${cleanCode}".`);
+      } else {
+        setAdminActionMsg(`No exact promo code "${cleanCode}" found in database.`);
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, 'promo_codes');
+    } finally {
+      setSearchingPromoDb(false);
+    }
+  };
+
+  const handleDeletePromoCode = async (promo: PromoCodeRecord) => {
+    if (!user?.email || !isTopAdmin) return;
+    try {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'promo_codes', promo.id));
+      batch.delete(doc(db, 'promo_codes_public', promo.code));
+      await batch.commit();
+      setSearchedPromoCodes((prev) => prev.filter((p) => p.id !== promo.id));
+      setConfirmDeletePromoId(null);
+      setAdminActionMsg(`Deleted promo code ${promo.code} (${promo.requesterName}).`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `promo_codes/${promo.id}`);
     }
   };
 
@@ -796,18 +1137,238 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
     const priceZmw = Math.max(0, Math.min(10000, Math.round(Number(rideEditDraft.priceZmw))));
     const promoDiscountZmw = Math.max(0, Math.min(2000, Math.round(Number(rideEditDraft.promoDiscountZmw))));
     const promoCommissionZmw = Math.max(0, Math.min(500, Math.round(Number(rideEditDraft.promoCommissionZmw))));
+    const trimmedEndedName = rideEditDraft.endedLocationName.trim().slice(0, 160);
+    const updatePayload: Record<string, unknown> = {
+      distanceKm,
+      priceZmw,
+      promoDiscountZmw,
+      promoCommissionZmw,
+      updatedAt: serverTimestamp(),
+    };
+    if (trimmedEndedName) {
+      updatePayload.endedLocationName = trimmedEndedName;
+      if (!Number.isFinite(ride.endedLat) || !Number.isFinite(ride.endedLng)) {
+        updatePayload.endedLat = ride.dropoffLat;
+        updatePayload.endedLng = ride.dropoffLng;
+      }
+    }
     try {
-      await updateDoc(doc(db, 'rides', ride.id), {
-        distanceKm,
-        priceZmw,
-        promoDiscountZmw,
-        promoCommissionZmw,
-        updatedAt: serverTimestamp(),
-      });
+      await updateDoc(doc(db, 'rides', ride.id), updatePayload);
       setEditingRideId(null);
       setAdminActionMsg(`Updated ride for ${ride.customerName}: ${distanceKm} km · K${priceZmw}.`);
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `rides/${ride.id}`);
+    }
+  };
+
+  const handleDeleteRide = async (ride: RideRecord) => {
+    if (!isTopAdmin) return;
+    try {
+      await deleteDoc(doc(db, 'rides', ride.id));
+      setConfirmDeleteRideId(null);
+      if (editingRideId === ride.id) {
+        setEditingRideId(null);
+      }
+      setAdminActionMsg(
+        `Deleted ${ride.status} ride record for ${ride.customerName}${ride.driverName ? ` / ${ride.driverName}` : ''}.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `rides/${ride.id}`);
+    }
+  };
+
+  const handleDeleteDriver = async (drv: DriverProfile) => {
+    if (!isTopAdmin) return;
+    setDeletingDriverId(drv.uid);
+    try {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'drivers', drv.uid));
+      batch.delete(doc(db, 'drivers_public', drv.uid));
+      await batch.commit();
+      setConfirmDeleteDriverId(null);
+      setAdminActionMsg(
+        `Permanently deleted driver ${drv.name} (${drv.carPlate}) from the system.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `drivers/${drv.uid}`);
+    } finally {
+      setDeletingDriverId(null);
+    }
+  };
+
+  const handleDeleteCustomer = async (cust: CustomerProfile) => {
+    if (!isTopAdmin) return;
+    setDeletingCustomerUid(cust.uid);
+    try {
+      await deleteDoc(doc(db, 'users_customers', cust.uid));
+      setConfirmDeleteCustomerUid(null);
+      setAdminActionMsg(`Deleted customer login profile for ${cust.name} (${cust.email}).`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `users_customers/${cust.uid}`);
+    } finally {
+      setDeletingCustomerUid(null);
+    }
+  };
+
+  const handleDeleteSubscription = async (sub: SubscriptionRecord) => {
+    if (!isTopAdmin) return;
+    setDeletingSubId(sub.id);
+    try {
+      await deleteDoc(doc(db, 'subscriptions', sub.id));
+      setConfirmDeleteSubId(null);
+      setAdminActionMsg(
+        `Deleted ${sub.status} subscription log for ${sub.driverName} (${sub.planType === 'monthly' ? 'Monthly' : 'Weekly'} · K${sub.amountZmw}).`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `subscriptions/${sub.id}`);
+    } finally {
+      setDeletingSubId(null);
+    }
+  };
+
+  const handleDeleteAllExpiredSubscriptions = async () => {
+    if (!isTopAdmin) return;
+    const expiredList = subscriptions.filter(
+      (s) =>
+        s.status === 'expired' ||
+        s.status === 'rejected' ||
+        (s.status === 'active' && s.endDate <= nowMs)
+    );
+    if (expiredList.length === 0) return;
+    setDeletingExpiredSubsBatch(true);
+    try {
+      const batch = writeBatch(db);
+      for (const s of expiredList.slice(0, 450)) {
+        batch.delete(doc(db, 'subscriptions', s.id));
+      }
+      await batch.commit();
+      setConfirmDeleteAllExpiredSubs(false);
+      setAdminActionMsg(
+        `Deleted ${expiredList.length} expired/rejected subscription log${expiredList.length === 1 ? '' : 's'}.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, 'subscriptions');
+    } finally {
+      setDeletingExpiredSubsBatch(false);
+    }
+  };
+
+  const handleClearAllAlerts = async () => {
+    if (!isTopAdmin || adminAlerts.length === 0) return;
+    setClearingAllAlerts(true);
+    try {
+      const batch = writeBatch(db);
+      for (const a of adminAlerts.slice(0, 450)) {
+        batch.delete(doc(db, 'admin_alerts', a.id));
+      }
+      await batch.commit();
+      setConfirmClearAllAlerts(false);
+      setAdminActionMsg(`Deleted ${adminAlerts.length} security login alert${adminAlerts.length === 1 ? '' : 's'}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, 'admin_alerts');
+    } finally {
+      setClearingAllAlerts(false);
+    }
+  };
+
+  const handleDeleteAllCancelledRides = async () => {
+    if (!isTopAdmin) return;
+    const cancelledList = rides.filter((r) => r.status === 'cancelled');
+    if (cancelledList.length === 0) return;
+    setDeletingCancelledBatch(true);
+    try {
+      const batch = writeBatch(db);
+      for (const r of cancelledList.slice(0, 450)) {
+        batch.delete(doc(db, 'rides', r.id));
+      }
+      await batch.commit();
+      setConfirmDeleteAllCancelled(false);
+      setAdminActionMsg(`Deleted ${cancelledList.length} cancelled ride${cancelledList.length === 1 ? '' : 's'}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, 'rides');
+    } finally {
+      setDeletingCancelledBatch(false);
+    }
+  };
+
+  const handleAddSubAdmin = async (
+    emailInput: string,
+    helperName?: string,
+    markAlertId?: string
+  ) => {
+    if (!user?.email || !isTopAdmin) return;
+    const emailLower = emailInput.trim().toLowerCase();
+    if (!/^[^/\s]+@[^/\s]+\.[^/\s]+$/.test(emailLower) || emailLower.length > 160) {
+      setAdminActionMsg('Enter a valid Google email address for the Sub-Admin.');
+      return;
+    }
+    if (emailLower === MAIN_ADMIN_EMAIL.toLowerCase()) {
+      setAdminActionMsg('Top Admin is already permanently authorized and cannot be added as a Sub-Admin.');
+      return;
+    }
+    setSavingSubAdmin(true);
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'admins', emailLower), {
+        email: emailLower,
+        addedBy: user.email,
+        role: 'sub_admin',
+        ...(helperName && helperName.trim() ? { name: helperName.trim().slice(0, 100) } : {}),
+        createdAt: serverTimestamp(),
+      });
+      if (markAlertId) {
+        batch.update(doc(db, 'admin_alerts', markAlertId), { read: true });
+      }
+      await batch.commit();
+      setNewSubAdminEmail('');
+      setNewSubAdminName('');
+      setAdminActionMsg(
+        `Added ${emailLower} as Sub-Admin (Subscriptions Approval Only).`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `admins/${emailLower}`);
+    } finally {
+      setSavingSubAdmin(false);
+    }
+  };
+
+  const handleRemoveSubAdmin = async (emailToRemove: string) => {
+    if (!isTopAdmin) return;
+    const emailLower = emailToRemove.trim().toLowerCase();
+    try {
+      await deleteDoc(doc(db, 'admins', emailLower));
+      setConfirmRemoveSubAdminEmail(null);
+      setAdminActionMsg(`Removed Sub-Admin access for ${emailLower}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `admins/${emailLower}`);
+    }
+  };
+
+  const handleRequestSubAdminAccess = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!user || !user.email || !user.emailVerified || adminReqSent) return;
+    setSendingAdminReq(true);
+    try {
+      const note = adminReqNote.trim().slice(0, 100);
+      const reason = note
+        ? `Admin Access Request (Sub-Admin): ${note}`
+        : 'Admin Access Request: Requesting Sub-Admin access to help approve driver subscriptions';
+      await addDoc(collection(db, 'admin_alerts'), {
+        uid: user.uid,
+        email: user.email,
+        name: user.displayName || 'B-Express User',
+        photoUrl: user.photoURL || '',
+        reason: reason.slice(0, 160),
+        alertType: 'admin_request',
+        read: false,
+        createdAt: serverTimestamp(),
+      });
+      setAdminReqSent(true);
+      setAdminReqNote('');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'admin_alerts');
+    } finally {
+      setSendingAdminReq(false);
     }
   };
 
@@ -970,7 +1531,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
           <div>
             <h2 className="text-2xl font-extrabold text-blue-950">Admin Restricted Access</h2>
             <p className="text-sm text-slate-600 mt-2">
-              Only the sole Admin email (<span className="font-mono font-semibold text-blue-900">{MAIN_ADMIN_EMAIL}</span>) can access B-Express Nakonde Admin. Any other login attempt is automatically rejected and logged.
+              Only the Top Admin (<span className="font-mono font-semibold text-blue-900">{MAIN_ADMIN_EMAIL}</span>) or an approved Sub-Admin (subscriptions only) can access this panel. Other attempts are logged under Security Alerts.
             </p>
           </div>
           <button
@@ -995,28 +1556,67 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
 
   if (!isAuthorized) {
     return (
-      <div className="flex-1 bg-blue-50/40 flex items-center justify-center p-6">
-        <div className="max-w-md w-full bg-white border-2 border-red-200 rounded-3xl p-8 text-center space-y-5 shadow-sm">
+      <div className="flex-1 bg-blue-50/40 flex items-center justify-center p-6 overflow-y-auto">
+        <div className="max-w-md w-full bg-white border-2 border-red-200 rounded-3xl p-7 text-center space-y-5 shadow-sm">
           <div className="w-16 h-16 mx-auto rounded-2xl bg-white border-2 border-red-200 shadow-xs flex items-center justify-center p-2">
             <RealIcon name="shield" alt="Restricted" tile={false} className="w-12 h-12" />
           </div>
           <div>
             <h2 className="text-xl font-extrabold text-red-700">Access Denied - Not an Admin</h2>
             <p className="text-sm text-slate-600 mt-2">
-              Signed in as <span className="font-mono font-semibold text-slate-900">{user.email}</span>. This account is not authorized for the B-Express Admin Panel, and the Admin has been notified.
+              Signed in as <span className="font-mono font-semibold text-slate-900">{user.email}</span>. This account is not authorized for the B-Express Admin Panel, and the Top Admin has been notified.
             </p>
           </div>
+
+          {user.emailVerified && (
+            <div className="bg-blue-50/60 border border-blue-200 rounded-2xl p-4 text-left space-y-3">
+              <div className="flex items-center gap-2 text-xs font-extrabold text-blue-950">
+                <UserPlus className="w-4 h-4 text-blue-700 shrink-0" />
+                Request Sub-Admin Access (Subscriptions Helper)
+              </div>
+              <p className="text-[11px] text-slate-600 leading-relaxed">
+                Need access to help approve driver subscriptions? Send a request to the Top Admin — it will appear under Security Alerts for approval.
+              </p>
+              {adminReqSent ? (
+                <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold rounded-xl px-3 py-2.5 flex items-center gap-2">
+                  <Check className="w-4 h-4 shrink-0" />
+                  Request sent! The Top Admin will review your request under Security Alerts.
+                </div>
+              ) : (
+                <form onSubmit={handleRequestSubAdminAccess} className="space-y-2.5">
+                  <input
+                    type="text"
+                    maxLength={100}
+                    value={adminReqNote}
+                    onChange={(e) => setAdminReqNote(e.target.value)}
+                    placeholder="Short note (e.g. Nakonde office assistant)"
+                    className="w-full min-h-[38px] px-3 bg-white border border-blue-200 rounded-xl text-xs outline-none focus:border-blue-600"
+                  />
+                  <button
+                    type="submit"
+                    disabled={sendingAdminReq}
+                    className="w-full min-h-[40px] bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white font-extrabold text-xs rounded-xl transition-colors"
+                  >
+                    {sendingAdminReq ? 'Sending Request...' : 'Request to Be Sub-Admin'}
+                  </button>
+                </form>
+              )}
+            </div>
+          )}
+
           <button
             type="button"
             onClick={onSignOut}
-            className="w-full min-h-[44px] bg-blue-700 hover:bg-blue-800 text-white font-bold text-sm rounded-xl transition-colors"
+            className="w-full min-h-[44px] bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-sm rounded-xl transition-colors"
           >
-            Sign Out & Switch Account
+            Sign Out &amp; Switch Account
           </button>
         </div>
       </div>
     );
   }
+
+  const activeSection: AdminSection = isSubAdmin ? 'subscriptions' : section;
 
   const filteredSubs = subscriptions.filter((s) => {
     if (subFilter === 'pending') return s.status === 'pending' || s.status === 'code_issued';
@@ -1024,41 +1624,69 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
     return s.status === 'expired' || (s.status === 'active' && s.endDate <= nowMs) || s.status === 'rejected';
   });
 
+  const sidebarItems: { id: AdminSection; label: string; icon: RealIconName }[] = isSubAdmin
+    ? [
+        {
+          id: 'subscriptions',
+          label: `Subscriptions (${kpis.pendingPayments})`,
+          icon: 'cash',
+        },
+      ]
+    : [
+        { id: 'overview', label: 'Overview & Map', icon: 'home' },
+        {
+          id: 'subscriptions',
+          label: `Subscriptions (${kpis.pendingPayments})`,
+          icon: 'cash',
+        },
+        {
+          id: 'drivers',
+          label: `Drivers (${kpis.pendingDriverApprovals})`,
+          icon: 'car',
+        },
+        {
+          id: 'adverts',
+          label: `Home Adverts (${homepageAdverts.filter((a) => a.status === 'active' && a.endDate > nowMs).length})`,
+          icon: 'star',
+        },
+        {
+          id: 'promos',
+          label: `Promo Codes (${promoCodes.filter((p) => p.status === 'pending').length})`,
+          icon: 'promoGift',
+        },
+        { id: 'rides', label: 'Rides & Pickups', icon: 'moto' },
+        { id: 'rankings', label: 'Weekly Top Drivers', icon: 'star' },
+        {
+          id: 'alerts',
+          label: `Logins & Alerts (${kpis.unreadAlerts})`,
+          icon: 'shield',
+        },
+        { id: 'pricing', label: 'Rates & Peak Hours', icon: 'clock' },
+        { id: 'app_controls', label: 'App Controls CMS', icon: 'settings' },
+        {
+          id: 'admins',
+          label: `Top Admin & Sub-Admins (${subAdmins.length})`,
+          icon: 'phone',
+        },
+      ];
+
   return (
     <div className="flex-1 flex flex-col lg:flex-row h-full overflow-hidden bg-blue-50/30">
       {/* Admin Sidebar */}
       <aside className="lg:w-64 bg-white border-b lg:border-b-0 lg:border-r border-blue-100 p-3 lg:p-4 flex lg:flex-col gap-1.5 overflow-x-auto shrink-0">
-        {(
-          [
-            { id: 'overview', label: 'Overview & Map', icon: 'home' },
-            {
-              id: 'subscriptions',
-              label: `Subscriptions (${kpis.pendingPayments})`,
-              icon: 'cash',
-            },
-            {
-              id: 'drivers',
-              label: `Drivers (${kpis.pendingDriverApprovals})`,
-              icon: 'car',
-            },
-            {
-              id: 'promos',
-              label: `Promo Codes (${promoCodes.filter((p) => p.status === 'pending').length})`,
-              icon: 'promoGift',
-            },
-            { id: 'rides', label: 'Rides & Pickups', icon: 'moto' },
-            { id: 'rankings', label: 'Weekly Top Drivers', icon: 'star' },
-            {
-              id: 'alerts',
-              label: `Security Alerts (${kpis.unreadAlerts})`,
-              icon: 'shield',
-            },
-            { id: 'pricing', label: 'Rates & Peak Hours', icon: 'clock' },
-            { id: 'app_controls', label: 'App Controls CMS', icon: 'settings' },
-            { id: 'admins', label: 'Sole Admin Email', icon: 'phone' },
-          ] as { id: AdminSection; label: string; icon: RealIconName }[]
-        ).map((item) => {
-          const active = section === item.id;
+        {isSubAdmin && (
+          <div className="hidden lg:block mb-2 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs">
+            <div className="font-extrabold text-amber-950 flex items-center gap-1.5">
+              <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0" />
+              Sub-Admin Mode
+            </div>
+            <p className="text-[11px] text-amber-800 mt-1">
+              Subscription approvals only. Other admin panels are reserved for the Top Admin.
+            </p>
+          </div>
+        )}
+        {sidebarItems.map((item) => {
+          const active = activeSection === item.id;
           return (
             <button
               key={item.id}
@@ -1088,8 +1716,19 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
           </div>
         )}
 
+        {isSubAdmin && (
+          <div className="bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+            <div className="flex items-center gap-2 font-bold">
+              <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>
+                Signed in as <span className="font-mono">{user.email}</span> · Sub-Admin (Driver Subscription Approvals Only)
+              </span>
+            </div>
+          </div>
+        )}
+
         {/* Pending Subscription Requests Banner */}
-        {kpis.pendingPayments > 0 && section !== 'subscriptions' && (
+        {kpis.pendingPayments > 0 && activeSection !== 'subscriptions' && (
           <div className="bg-blue-50 border border-blue-300 rounded-2xl px-4 py-3 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 text-blue-950 text-xs font-bold">
               <RealIcon name="shield" alt="Pending" className="w-5 h-5 shrink-0" />
@@ -1110,14 +1749,13 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
           </div>
         )}
 
-        {/* Unread Unauthorized Login Notification Banner */}
-        {kpis.unreadAlerts > 0 && section !== 'alerts' && (
+        {/* Unread Security Alert / Admin Request Notification Banner (Top Admin Only) */}
+        {isTopAdmin && kpis.unreadAlerts > 0 && activeSection !== 'alerts' && (
           <div className="bg-red-50 border border-red-200 rounded-2xl px-4 py-3 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 text-red-800 text-xs font-bold">
               <RealIcon name="shield" alt="Alert" className="w-5 h-5 shrink-0" />
               <span>
-                {kpis.unreadAlerts} rejected unauthorized Admin login attempt
-                {kpis.unreadAlerts === 1 ? '' : 's'} detected.
+                {kpis.unreadAlerts} unread security alert{kpis.unreadAlerts === 1 ? '' : 's'} / admin access request{kpis.unreadAlerts === 1 ? '' : 's'}.
               </span>
             </div>
             <button
@@ -1130,54 +1768,77 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
           </div>
         )}
 
-        {/* Admin-Only KPI & Earnings Row */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
-          <div className="bg-white border border-blue-100 rounded-2xl p-4">
-            <div className="text-xs font-semibold text-slate-500">Total Customers</div>
-            <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
-              {kpis.totalCustomers}
+        {/* Role-Scoped KPI Row */}
+        {isSubAdmin ? (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="bg-white border border-blue-200 rounded-2xl p-4">
+              <div className="text-xs font-semibold text-slate-500">Pending Subscription Requests</div>
+              <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-700 mt-1">
+                {kpis.pendingPayments}
+              </div>
+            </div>
+            <div className="bg-white border border-emerald-200 rounded-2xl p-4">
+              <div className="text-xs font-semibold text-slate-500">Activated Drivers</div>
+              <div className="text-2xl font-extrabold font-mono tabular-nums text-emerald-700 mt-1">
+                {kpis.activeDriversCount}
+              </div>
+            </div>
+            <div className="bg-white border border-blue-100 rounded-2xl p-4">
+              <div className="text-xs font-semibold text-slate-500">Total Registered Drivers</div>
+              <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
+                {kpis.totalDrivers}
+              </div>
             </div>
           </div>
-          <div className="bg-white border border-blue-100 rounded-2xl p-4">
-            <div className="text-xs font-semibold text-slate-500">Drivers (Cars & Bikes)</div>
-            <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
-              {kpis.totalDrivers}
+        ) : (
+          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
+            <div className="bg-white border border-blue-100 rounded-2xl p-4">
+              <div className="text-xs font-semibold text-slate-500">Total Customers</div>
+              <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
+                {kpis.totalCustomers}
+              </div>
+            </div>
+            <div className="bg-white border border-blue-100 rounded-2xl p-4">
+              <div className="text-xs font-semibold text-slate-500">Drivers (Bikes, Cars &amp; Trucks)</div>
+              <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
+                {kpis.totalDrivers}
+              </div>
+            </div>
+            <div className="bg-white border border-blue-100 rounded-2xl p-4">
+              <div className="text-xs font-semibold text-slate-500">Activated Drivers</div>
+              <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-700 mt-1">
+                {kpis.activeDriversCount}{' '}
+                <span className="text-xs font-semibold text-slate-500">
+                  ({kpis.onlineCount} online)
+                </span>
+              </div>
+            </div>
+            <div className="bg-white border border-blue-100 rounded-2xl p-4">
+              <div className="text-xs font-semibold text-slate-500">Clients Picked Up</div>
+              <div className="text-2xl font-extrabold font-mono tabular-nums text-emerald-700 mt-1">
+                {kpis.totalPickedUp}{' '}
+                <span className="text-xs font-semibold text-slate-500">
+                  ({kpis.pickedUpActiveCount} active)
+                </span>
+              </div>
+            </div>
+            <div className="bg-white border border-blue-100 rounded-2xl p-4">
+              <div className="text-xs font-semibold text-slate-500">Fleet Fares (Admin)</div>
+              <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
+                K{kpis.totalRideRevenueZmw}
+              </div>
+            </div>
+            <div className="bg-white border border-emerald-200 rounded-2xl p-4 bg-emerald-50/30">
+              <div className="text-xs font-semibold text-emerald-800">Subscriptions Revenue</div>
+              <div className="text-2xl font-extrabold font-mono tabular-nums text-emerald-700 mt-1">
+                K{kpis.totalCashSubsZmw}
+              </div>
             </div>
           </div>
-          <div className="bg-white border border-blue-100 rounded-2xl p-4">
-            <div className="text-xs font-semibold text-slate-500">Activated Drivers</div>
-            <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-700 mt-1">
-              {kpis.activeDriversCount}{' '}
-              <span className="text-xs font-semibold text-slate-500">
-                ({kpis.onlineCount} online)
-              </span>
-            </div>
-          </div>
-          <div className="bg-white border border-blue-100 rounded-2xl p-4">
-            <div className="text-xs font-semibold text-slate-500">Clients Picked Up</div>
-            <div className="text-2xl font-extrabold font-mono tabular-nums text-emerald-700 mt-1">
-              {kpis.totalPickedUp}{' '}
-              <span className="text-xs font-semibold text-slate-500">
-                ({kpis.pickedUpActiveCount} active)
-              </span>
-            </div>
-          </div>
-          <div className="bg-white border border-blue-100 rounded-2xl p-4">
-            <div className="text-xs font-semibold text-slate-500">Fleet Fares (Admin)</div>
-            <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
-              K{kpis.totalRideRevenueZmw}
-            </div>
-          </div>
-          <div className="bg-white border border-emerald-200 rounded-2xl p-4 bg-emerald-50/30">
-            <div className="text-xs font-semibold text-emerald-800">Subscriptions Revenue</div>
-            <div className="text-2xl font-extrabold font-mono tabular-nums text-emerald-700 mt-1">
-              K{kpis.totalCashSubsZmw}
-            </div>
-          </div>
-        </div>
+        )}
 
         {/* Section 1: Overview & Live Nakonde Fleet Map */}
-        {section === 'overview' && (
+        {isTopAdmin && activeSection === 'overview' && (
           <div className="space-y-4">
             <div className="flex items-center justify-between">
               <h2 className="text-lg font-extrabold text-blue-950">
@@ -1201,7 +1862,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
         )}
 
         {/* Section 2: Driver Subscription Requests & Instant Activation */}
-        {section === 'subscriptions' && (
+        {activeSection === 'subscriptions' && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
@@ -1212,25 +1873,79 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                   Car: K{pricing.weeklySubscriptionZmw}/7d · K{pricing.monthlySubscriptionZmw ?? 350}/30d | Motorbike: K{pricing.motoWeeklySubscriptionZmw ?? 60}/7d · K{pricing.motoMonthlySubscriptionZmw ?? 200}/30d | Ride Truck: K{pricing.truckWeeklySubscriptionZmw ?? 150}/7d · K{pricing.truckMonthlySubscriptionZmw ?? 500}/30d. Clicking Accept &amp; Activate immediately activates the driver on their chosen plan.
                 </p>
               </div>
-              <div className="flex items-center gap-1 p-1 bg-blue-100/70 rounded-xl">
-                {[
-                  { id: 'pending', label: 'Asking for Subscription' },
-                  { id: 'active', label: 'Active' },
-                  { id: 'expired', label: 'Expired' },
-                ].map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() =>
-                      setSubFilter(tab.id as 'pending' | 'active' | 'expired')
-                    }
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
-                      subFilter === tab.id ? 'bg-blue-700 text-white shadow-sm' : 'text-blue-900'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
+              <div className="flex flex-wrap items-center gap-2">
+                {(() => {
+                  const pendingSubCount = subscriptions.filter(
+                    (s) => s.status === 'pending' || s.status === 'code_issued'
+                  ).length;
+                  const activeSubCount = subscriptions.filter(
+                    (s) => s.status === 'active' && s.endDate > nowMs
+                  ).length;
+                  const expiredSubCount = subscriptions.filter(
+                    (s) =>
+                      s.status === 'expired' ||
+                      s.status === 'rejected' ||
+                      (s.status === 'active' && s.endDate <= nowMs)
+                  ).length;
+                  return (
+                    <>
+                      <div className="flex items-center gap-1 p-1 bg-blue-100/70 rounded-xl">
+                        {[
+                          { id: 'pending', label: `Asking (${pendingSubCount})` },
+                          { id: 'active', label: `Active (${activeSubCount})` },
+                          { id: 'expired', label: `Expired (${expiredSubCount})` },
+                        ].map((tab) => (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() =>
+                              setSubFilter(tab.id as 'pending' | 'active' | 'expired')
+                            }
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+                              subFilter === tab.id ? 'bg-blue-700 text-white shadow-sm' : 'text-blue-900'
+                            }`}
+                          >
+                            {tab.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {isTopAdmin && expiredSubCount > 0 && (
+                        confirmDeleteAllExpiredSubs ? (
+                          <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-xl px-2.5 py-1">
+                            <button
+                              type="button"
+                              disabled={deletingExpiredSubsBatch}
+                              onClick={() => void handleDeleteAllExpiredSubscriptions()}
+                              className="px-2.5 py-1 bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white rounded-lg text-xs font-extrabold inline-flex items-center gap-1 whitespace-nowrap"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              {deletingExpiredSubsBatch
+                                ? 'Deleting...'
+                                : `Confirm Delete ${expiredSubCount} Expired`}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteAllExpiredSubs(false)}
+                              className="px-2 py-1 text-xs font-bold text-slate-600 hover:text-slate-900"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteAllExpiredSubs(true)}
+                            className="px-3 py-2 bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Delete Expired Logs ({expiredSubCount})
+                          </button>
+                        )
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             </div>
 
@@ -1245,10 +1960,25 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                     sub.planType === 'monthly' ? 'monthly' : 'weekly';
                   const matchedPlan: SubscriptionPlan = matchedPlanEdits[sub.id] || requestedPlan;
                   const matchingDriver = drivers.find((d) => d.uid === sub.driverId);
+                  const isSubExpiredOrRejected =
+                    sub.status === 'expired' ||
+                    sub.status === 'rejected' ||
+                    (sub.status === 'active' && sub.endDate <= nowMs);
+                  const driverCurrentlyActive = matchingDriver
+                    ? matchingDriver.status === 'active' &&
+                      isSubscriptionCurrentlyActive(
+                        matchingDriver.subscriptionStatus,
+                        matchingDriver.subscriptionEndDate,
+                        nowMs
+                      )
+                    : false;
+
                   return (
                     <div
                       key={sub.id}
-                      className="bg-white border border-blue-100 rounded-2xl p-4 space-y-3"
+                      className={`bg-white border rounded-2xl p-4 space-y-3 ${
+                        isSubExpiredOrRejected ? 'border-red-200' : 'border-blue-100'
+                      }`}
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div>
@@ -1262,6 +1992,11 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                             {sub.vehicleType && (
                               <span className="px-2 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200 text-[10px] font-extrabold uppercase">
                                 {formatVehicleTypeLabel(sub.vehicleType)}
+                              </span>
+                            )}
+                            {isSubExpiredOrRejected && (
+                              <span className="px-2 py-0.5 rounded bg-red-100 text-red-800 text-[10px] font-extrabold uppercase">
+                                {sub.status === 'rejected' ? 'Rejected' : 'Expired'}
                               </span>
                             )}
                           </div>
@@ -1290,19 +2025,20 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                             {sub.promoDiscountZmw || 0})
                           </div>
                         )}
-                        {sub.status === 'active' && (
+                        {sub.status === 'active' && sub.endDate > nowMs && (
                           <div className="text-emerald-700 font-bold font-mono tabular-nums">
                             {formatSubscriptionCountdown(sub.endDate, nowMs)}
                           </div>
                         )}
-                        {sub.status === 'active' && sub.endDate > 0 && (
+                        {sub.endDate > 0 && (
                           <div className="text-slate-500">
-                            Ends: {new Date(sub.endDate).toLocaleString()}
+                            {isSubExpiredOrRejected ? 'Expired on:' : 'Ends:'}{' '}
+                            {new Date(sub.endDate).toLocaleString()}
                           </div>
                         )}
                       </div>
 
-                      {sub.status === 'active' && matchingDriver && (
+                      {sub.status === 'active' && sub.endDate > nowMs && matchingDriver && (
                         <SubscriptionCalendar
                           driverStatus={matchingDriver.status}
                           subscriptionStatus={matchingDriver.subscriptionStatus}
@@ -1377,6 +2113,83 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                           </div>
                         </div>
                       )}
+
+                      {/* Top Admin Delete Provisions for Subscription Logs & Expired Drivers */}
+                      {isTopAdmin && (
+                        <div className="pt-2 border-t border-blue-100 flex flex-wrap items-center justify-between gap-2">
+                          {isSubExpiredOrRejected && matchingDriver && !driverCurrentlyActive ? (
+                            confirmDeleteDriverId === matchingDriver.uid ? (
+                              <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-300 rounded-lg px-2 py-1">
+                                <button
+                                  type="button"
+                                  disabled={deletingDriverId === matchingDriver.uid}
+                                  onClick={() => void handleDeleteDriver(matchingDriver)}
+                                  className="px-2 py-1 bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white rounded text-[11px] font-extrabold whitespace-nowrap"
+                                >
+                                  {deletingDriverId === matchingDriver.uid
+                                    ? 'Deleting...'
+                                    : 'Confirm Delete Driver'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteDriverId(null)}
+                                  className="px-1.5 py-1 text-[11px] font-bold text-slate-600"
+                                >
+                                  Keep
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteDriverId(matchingDriver.uid)}
+                                className="px-2.5 py-1.5 bg-amber-50 hover:bg-red-600 text-amber-900 hover:text-white border border-amber-300 hover:border-red-600 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                                title="Delete expired driver from system or leave them kept to renew later"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                Delete Expired Driver
+                              </button>
+                            )
+                          ) : (
+                            <span className="text-[11px] text-slate-400">
+                              {isSubExpiredOrRejected
+                                ? matchingDriver
+                                  ? 'Driver renewed & kept'
+                                  : 'Driver removed from system'
+                                : 'Top Admin Log Control'}
+                            </span>
+                          )}
+
+                          {confirmDeleteSubId === sub.id ? (
+                            <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-lg px-2 py-1 ml-auto">
+                              <button
+                                type="button"
+                                disabled={deletingSubId === sub.id}
+                                onClick={() => void handleDeleteSubscription(sub)}
+                                className="px-2.5 py-1 bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white rounded text-[11px] font-extrabold whitespace-nowrap"
+                              >
+                                {deletingSubId === sub.id ? 'Deleting...' : 'Confirm Delete Log'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteSubId(null)}
+                                className="px-1.5 py-1 text-[11px] font-bold text-slate-600"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteSubId(sub.id)}
+                              className="px-2.5 py-1.5 bg-red-50 hover:bg-red-600 text-red-700 hover:text-white border border-red-200 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 ml-auto whitespace-nowrap transition-colors"
+                              title="Delete subscription log"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Delete Log
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1386,20 +2199,73 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
         )}
 
         {/* Section 3: Driver Management -> Instant Activation Matching Driver's Selected Plan */}
-        {section === 'drivers' && (
+        {isTopAdmin && activeSection === 'drivers' && (() => {
+          const activeDriversCount = drivers.filter(
+            (d) =>
+              d.status === 'active' &&
+              isSubscriptionCurrentlyActive(d.subscriptionStatus, d.subscriptionEndDate, nowMs)
+          ).length;
+          const expiredDriversCount = drivers.filter(
+            (d) =>
+              d.status === 'blocked' ||
+              d.subscriptionStatus === 'expired' ||
+              (d.subscriptionStatus === 'active' && d.subscriptionEndDate <= nowMs)
+          ).length;
+          const pendingDriversCount = drivers.length - activeDriversCount - expiredDriversCount;
+          const visibleDrivers = drivers.filter((d) => {
+            const isAct =
+              d.status === 'active' &&
+              isSubscriptionCurrentlyActive(d.subscriptionStatus, d.subscriptionEndDate, nowMs);
+            const isExp =
+              d.status === 'blocked' ||
+              d.subscriptionStatus === 'expired' ||
+              (d.subscriptionStatus === 'active' && d.subscriptionEndDate <= nowMs);
+            if (driverFilter === 'active') return isAct;
+            if (driverFilter === 'expired') return isExp;
+            if (driverFilter === 'pending') return !isAct && !isExp;
+            return true;
+          });
+
+          return (
           <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h2 className="text-lg font-extrabold text-blue-950">
                   Nakonde Drivers &amp; Subscription Activation ({drivers.length})
                 </h2>
                 <p className="text-xs text-slate-500">
-                  When a driver selects Weekly (7 Days) or Monthly (30 Days) in the Driver Panel, clicking <span className="font-bold text-emerald-700">Activate Driver</span> immediately activates them on their chosen plan and starts counting their subscription days. Driver earnings are visible only here in Admin.
+                  Activate weekly (7-day) or monthly (30-day) drivers, keep or renew expired drivers, suspend drivers, or permanently delete any driver with confirmation.
                 </p>
               </div>
+              <div className="flex items-center gap-1 p-1 bg-blue-100/70 rounded-xl">
+                {(
+                  [
+                    { id: 'all', label: `All (${drivers.length})` },
+                    { id: 'active', label: `Active (${activeDriversCount})` },
+                    { id: 'pending', label: `Pending (${Math.max(0, pendingDriversCount)})` },
+                    { id: 'expired', label: `Expired / Suspended (${expiredDriversCount})` },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setDriverFilter(tab.id)}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+                      driverFilter === tab.id ? 'bg-blue-700 text-white shadow-sm' : 'text-blue-900'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
             </div>
+            {visibleDrivers.length === 0 ? (
+              <div className="bg-white border border-blue-100 rounded-2xl p-8 text-center text-sm text-slate-500">
+                No drivers match this filter.
+              </div>
+            ) : (
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-              {drivers.map((drv) => {
+              {visibleDrivers.map((drv) => {
                 const subValid = isSubscriptionCurrentlyActive(
                   drv.subscriptionStatus,
                   drv.subscriptionEndDate,
@@ -1783,42 +2649,272 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                       )}
                     </div>
 
-                    {drv.status !== 'blocked' && (
-                      <button
-                        type="button"
-                        onClick={() => handleSetDriverStatus(drv.uid, 'blocked')}
-                        className="w-full min-h-[38px] border border-red-200 text-red-700 hover:bg-red-50 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5"
-                      >
-                        <Ban className="w-3.5 h-3.5" />
-                        Block / Suspend Driver
-                      </button>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      {drv.status !== 'blocked' && (
+                        <button
+                          type="button"
+                          onClick={() => handleSetDriverStatus(drv.uid, 'blocked')}
+                          className="flex-1 min-h-[38px] px-3 border border-amber-300 bg-amber-50/50 text-amber-900 hover:bg-amber-100 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap"
+                        >
+                          <Ban className="w-3.5 h-3.5 shrink-0" />
+                          Block / Suspend
+                        </button>
+                      )}
+
+                      {confirmDeleteDriverId === drv.uid ? (
+                        <div className="flex-1 min-w-[200px] flex items-center gap-1.5 bg-red-50 border border-red-300 rounded-xl p-1">
+                          <button
+                            type="button"
+                            disabled={deletingDriverId === drv.uid}
+                            onClick={() => void handleDeleteDriver(drv)}
+                            className="flex-1 min-h-[34px] px-2.5 bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white rounded-lg text-xs font-extrabold flex items-center justify-center gap-1 whitespace-nowrap"
+                          >
+                            <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                            {deletingDriverId === drv.uid ? 'Deleting...' : 'Confirm Delete'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteDriverId(null)}
+                            className="px-2.5 min-h-[34px] text-xs font-bold text-slate-600 hover:text-slate-900"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteDriverId(drv.uid)}
+                          className="flex-1 min-h-[38px] px-3 border border-red-200 bg-red-50/40 text-red-700 hover:bg-red-600 hover:text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                          Delete Driver
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               })}
             </div>
+            )}
           </div>
-        )}
+          );
+        })()}
 
         {/* Section 3B: Promo Codes, Social Creators, Customer & Driver Attribution, and Admin-Only Cash/MoMo Payouts */}
-        {section === 'promos' && (
+        {isTopAdmin && activeSection === 'promos' && (() => {
+          const pendingCount = promoCodes.filter((p) => p.status === 'pending').length;
+          const activeCount = promoCodes.filter((p) => p.status === 'active').length;
+          const pausedCount = promoCodes.filter((p) => p.status === 'paused').length;
+          const rejectedCount = promoCodes.filter((p) => p.status === 'rejected').length;
+          const qLower = promoSearch.trim().toLowerCase();
+          const filteredPromoCodes = promoCodes.filter((p) => {
+            if (promoFilter !== 'all' && p.status !== promoFilter) return false;
+            if (!qLower) return true;
+            return (
+              p.code.toLowerCase().includes(qLower) ||
+              p.requesterName.toLowerCase().includes(qLower) ||
+              p.socialHandle.toLowerCase().includes(qLower) ||
+              p.momoNumber.toLowerCase().includes(qLower)
+            );
+          });
+          const hasMorePromos =
+            recentPromoCodes.length >= promoFetchLimit ||
+            (totalPromoCount !== null && recentPromoCodes.length < totalPromoCount);
+
+          return (
           <div className="space-y-4">
-            <div>
-              <h2 className="text-lg font-extrabold text-blue-950">
-                Promo Codes, Earnings Analytics &amp; Payout Calculator ({promoCodes.length})
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                All promo earnings and payout totals are visible only here in Admin. Edit 10% discounts, commissions &amp; MoMo numbers, inspect riders &amp; drivers who used each code, and pay via Cash or Mobile Money.
-              </p>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-extrabold text-blue-950">
+                  Promo Codes, Instant Approvals &amp; Payouts ({totalPromoCount ?? promoCodes.length})
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  New promo code requests appear instantly at the top for approval with no limit on how many promo codes can be created or active.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowQuickCreatePromo((prev) => !prev)}
+                className="min-h-[40px] px-4 bg-blue-700 hover:bg-blue-800 text-white rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-4 h-4" />
+                {showQuickCreatePromo ? 'Hide Create Form' : 'Create Active Promo Code'}
+              </button>
             </div>
 
-            {promoCodes.length === 0 ? (
+            {showQuickCreatePromo && (
+              <form
+                onSubmit={handleAdminCreatePromo}
+                className="bg-white border border-blue-200 rounded-2xl p-4 shadow-xs space-y-3"
+              >
+                <div className="text-xs font-extrabold text-blue-950">
+                  Create Instant Active Promo Code (Unlimited — Active Immediately)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 text-xs">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Promo Code *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={24}
+                      value={quickPromoCode}
+                      onChange={(e) => setQuickPromoCode(sanitizePromoCode(e.target.value))}
+                      placeholder="NAKONDE20"
+                      className="w-full min-h-[38px] px-2.5 bg-blue-50/40 border border-blue-200 rounded-lg font-mono font-extrabold uppercase outline-none focus:bg-white focus:border-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Creator / Campaign *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={100}
+                      value={quickPromoName}
+                      onChange={(e) => setQuickPromoName(e.target.value)}
+                      placeholder="e.g. Nakonde Weekend"
+                      className="w-full min-h-[38px] px-2.5 bg-blue-50/40 border border-blue-200 rounded-lg outline-none focus:bg-white focus:border-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Phone
+                    </label>
+                    <input
+                      type="tel"
+                      maxLength={32}
+                      value={quickPromoPhone}
+                      onChange={(e) => setQuickPromoPhone(e.target.value)}
+                      placeholder="0977 123 456"
+                      className="w-full min-h-[38px] px-2.5 bg-blue-50/40 border border-blue-200 rounded-lg font-mono outline-none focus:bg-white focus:border-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      MoMo Number
+                    </label>
+                    <input
+                      type="tel"
+                      maxLength={32}
+                      value={quickPromoMomo}
+                      onChange={(e) => setQuickPromoMomo(e.target.value)}
+                      placeholder="Same as phone"
+                      className="w-full min-h-[38px] px-2.5 bg-blue-50/40 border border-blue-200 rounded-lg font-mono outline-none focus:bg-white focus:border-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Discount (%)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={90}
+                      value={quickPromoDiscount}
+                      onChange={(e) => setQuickPromoDiscount(Number(e.target.value))}
+                      className="w-full min-h-[38px] px-2.5 bg-blue-50/40 border border-blue-200 rounded-lg font-mono font-bold outline-none focus:bg-white focus:border-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Grant / Ride (K)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={500}
+                      value={quickPromoCommission}
+                      onChange={(e) => setQuickPromoCommission(Number(e.target.value))}
+                      className="w-full min-h-[38px] px-2.5 bg-blue-50/40 border border-blue-200 rounded-lg font-mono font-bold outline-none focus:bg-white focus:border-blue-600"
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={creatingQuickPromo}
+                    className="min-h-[38px] px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-xl text-xs font-extrabold whitespace-nowrap"
+                  >
+                    {creatingQuickPromo ? 'Creating...' : 'Activate Promo Code Now'}
+                  </button>
+                  <span className="text-[11px] text-slate-500">
+                    Immediately usable by riders and drivers.
+                  </span>
+                </div>
+              </form>
+            )}
+
+            {/* Status Filter Tabs + Instant Search */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-white border border-blue-200 rounded-xl">
+                {(
+                  [
+                    { id: 'all', label: `All (${promoCodes.length})` },
+                    { id: 'pending', label: `Pending Approval (${pendingCount})` },
+                    { id: 'active', label: `Active (${activeCount})` },
+                    { id: 'paused', label: `Paused (${pausedCount})` },
+                    { id: 'rejected', label: `Rejected (${rejectedCount})` },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setPromoFilter(tab.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+                      promoFilter === tab.id
+                        ? tab.id === 'pending' && pendingCount > 0
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-blue-700 text-white'
+                        : 'text-slate-600 hover:text-blue-900'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1.5 flex-1 max-w-sm min-w-[220px]">
+                <div className="relative flex-1">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={promoSearch}
+                    onChange={(e) => setPromoSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleSearchPromoInDb();
+                      }
+                    }}
+                    placeholder="Filter or find exact promo code..."
+                    className="w-full min-h-[38px] pl-8 pr-3 bg-white border border-blue-200 rounded-xl text-xs outline-none focus:border-blue-600"
+                  />
+                </div>
+                {promoSearch.trim().length >= 2 && (
+                  <button
+                    type="button"
+                    disabled={searchingPromoDb}
+                    onClick={() => void handleSearchPromoInDb()}
+                    className="min-h-[38px] px-3 bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-900 rounded-xl text-xs font-extrabold whitespace-nowrap"
+                  >
+                    {searchingPromoDb ? '...' : 'Find in DB'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {filteredPromoCodes.length === 0 ? (
               <div className="bg-white border border-blue-100 rounded-2xl p-8 text-center text-sm text-slate-500">
-                No promo code requests submitted yet.
+                {promoCodes.length === 0
+                  ? 'No promo code requests submitted yet.'
+                  : 'No promo codes match the selected tab or search filter.'}
               </div>
             ) : (
               <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-                {promoCodes.map((promo) => {
+                {filteredPromoCodes.map((promo) => {
                   const matchedRides = rides.filter((r) => r.promoCode === promo.code);
                   const activePromoRides = matchedRides.filter((r) => r.status !== 'cancelled');
                   const uniqueCustomerCount = new Set(activePromoRides.map((r) => r.customerId)).size;
@@ -1863,6 +2959,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                   });
 
                   const editState = promoEdits[promo.id] ?? {
+                    code: promo.code,
                     discount: promo.discountPercent,
                     commission: promo.commissionPerRideZmw,
                     momoNumber: promo.momoNumber,
@@ -1871,11 +2968,23 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                     editState.payoutInput !== undefined
                       ? Number(editState.payoutInput)
                       : payoutCalc.approxDueZmw;
+                  const safeSocialUrl = resolveSocialProfileUrl(
+                    promo.socialPlatform,
+                    promo.socialHandle,
+                    promo.socialLink
+                  );
+                  const isHighReach = promo.followersCount >= 10000;
 
                   return (
                     <div
                       key={promo.id}
-                      className="bg-white border border-blue-100 rounded-2xl p-4 space-y-3.5"
+                      className={`bg-white rounded-2xl p-4 space-y-3.5 border ${
+                        promo.status === 'pending'
+                          ? 'border-blue-400 ring-1 ring-blue-200'
+                          : promo.status === 'rejected'
+                            ? 'border-red-200 bg-red-50/15'
+                            : 'border-blue-100'
+                      }`}
                     >
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div>
@@ -1904,12 +3013,6 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                           <div className="text-xs font-bold text-slate-800 mt-0.5">
                             {promo.requesterName} · {promo.requesterPhone}
                           </div>
-                          <div className="text-xs text-blue-800 font-semibold mt-0.5">
-                            {promo.socialPlatform}: {promo.socialHandle} ·{' '}
-                            <span className="font-mono font-extrabold">
-                              {promo.followersCount.toLocaleString()} followers
-                            </span>
-                          </div>
                         </div>
 
                         <div className="text-right text-xs bg-blue-50 border border-blue-100 rounded-xl px-3 py-1.5">
@@ -1928,6 +3031,57 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                             </button>
                           </div>
                         </div>
+                      </div>
+
+                      {/* Social Media Profile Link, Followers/Subscribers & Engagement Verification */}
+                      <div className="bg-sky-50/70 border border-sky-200 rounded-xl p-3 text-xs space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="px-2 py-0.5 rounded bg-white border border-sky-200 text-sky-900 font-extrabold text-[11px]">
+                              {promo.socialPlatform}
+                            </span>
+                            <span className="font-bold text-slate-800">{promo.socialHandle}</span>
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-mono font-extrabold text-[11px] ${
+                                isHighReach
+                                  ? 'bg-emerald-100 text-emerald-900'
+                                  : 'bg-blue-100 text-blue-900'
+                              }`}
+                            >
+                              <Users className="w-3 h-3" />
+                              {promo.followersCount.toLocaleString()} followers / subs
+                            </span>
+                            {isHighReach && (
+                              <span className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-extrabold uppercase">
+                                High Reach
+                              </span>
+                            )}
+                          </div>
+                          {safeSocialUrl ? (
+                            <a
+                              href={safeSocialUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-blue-700 hover:bg-blue-800 text-white rounded-lg text-[11px] font-extrabold shrink-0"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              Check Profile Link
+                            </a>
+                          ) : (
+                            <span className="text-[11px] text-slate-500 italic">No valid URL link</span>
+                          )}
+                        </div>
+                        {safeSocialUrl && (
+                          <div className="text-[11px] text-blue-800 font-mono truncate">
+                            Link: {safeSocialUrl}
+                          </div>
+                        )}
+                        {promo.engagementSummary && (
+                          <div className="text-[11px] text-slate-700 bg-white border border-sky-100 rounded-lg px-2.5 py-1.5">
+                            <span className="font-bold text-sky-950">Engagement:</span>{' '}
+                            {promo.engagementSummary}
+                          </div>
+                        )}
                       </div>
 
                       {/* Usage & Total App Revenue Generated (Riders + Drivers) */}
@@ -1963,7 +3117,36 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                         </div>
                       </div>
 
-                      {/* Admin-Editable Promo Code Settings (Discount %, Commission, MoMo Number) */}
+                      {/* Admin-Editable Promo Code Name (change before approving) & Settings */}
+                      <div className="bg-amber-50/50 border border-amber-200 rounded-xl p-3 space-y-1.5 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="font-extrabold text-amber-950 text-[11px]">
+                            Promo Code Name (Admin can rename before approving)
+                          </label>
+                          {sanitizePromoCode(editState.code) !== promo.code && (
+                            <span className="text-[10px] font-mono font-bold text-amber-800 bg-amber-100 px-2 py-0.5 rounded">
+                              Requested: {promo.code}
+                            </span>
+                          )}
+                        </div>
+                        <input
+                          type="text"
+                          maxLength={24}
+                          value={editState.code}
+                          onChange={(e) =>
+                            setPromoEdits((prev) => ({
+                              ...prev,
+                              [promo.id]: {
+                                ...editState,
+                                code: sanitizePromoCode(e.target.value),
+                              },
+                            }))
+                          }
+                          placeholder="e.g. NAKONDE10"
+                          className="w-full min-h-[38px] px-3 bg-white border border-amber-300 rounded-lg font-mono font-extrabold uppercase text-blue-950 outline-none focus:border-blue-600"
+                        />
+                      </div>
+
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
                         <div>
                           <label className="block text-[11px] font-semibold text-slate-600 mb-1">
@@ -2163,7 +3346,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                         </div>
                       )}
 
-                      {/* Admin Approval & Status Actions */}
+                      {/* Admin Approval, Reject & Delete Actions */}
                       <div className="flex flex-wrap gap-2">
                         <button
                           type="button"
@@ -2176,7 +3359,11 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                           className="flex-1 min-h-[38px] px-3 bg-blue-700 hover:bg-blue-800 text-white rounded-xl text-xs font-extrabold flex items-center justify-center gap-1"
                         >
                           <Check className="w-3.5 h-3.5" />
-                          {promo.status === 'pending' ? 'Approve & Activate' : 'Save Edits'}
+                          {promo.status === 'pending'
+                            ? sanitizePromoCode(editState.code) !== promo.code
+                              ? `Accept as ${sanitizePromoCode(editState.code)}`
+                              : 'Accept & Approve'
+                            : 'Save Edits'}
                         </button>
                         {promo.status !== 'active' && promo.status !== 'pending' && (
                           <button
@@ -2184,7 +3371,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                             onClick={() => handlePromoStatus(promo, 'active')}
                             className="min-h-[38px] px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-extrabold"
                           >
-                            Reactivate
+                            Accept / Reactivate
                           </button>
                         )}
                         {promo.status === 'active' && (
@@ -2206,224 +3393,798 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                             Reject
                           </button>
                         )}
+                        {confirmDeletePromoId === promo.id ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void handleDeletePromoCode(promo)}
+                              className="min-h-[38px] px-3 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-extrabold inline-flex items-center gap-1"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Confirm Delete
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeletePromoId(null)}
+                              className="min-h-[38px] px-2.5 border border-slate-200 text-slate-600 hover:bg-slate-50 rounded-xl text-xs font-bold"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeletePromoId(promo.id)}
+                            className={`min-h-[38px] px-3 rounded-xl text-xs font-extrabold inline-flex items-center gap-1 ${
+                              promo.status === 'rejected'
+                                ? 'bg-red-600 hover:bg-red-700 text-white'
+                                : 'border border-red-200 text-red-700 hover:bg-red-50'
+                            }`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            {promo.status === 'rejected' ? 'Delete Rejected' : 'Delete'}
+                          </button>
+                        )}
                       </div>
                     </div>
                   );
                 })}
               </div>
             )}
+
+            {hasMorePromos && (
+              <div className="pt-1 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => setPromoFetchLimit((prev) => prev + 200)}
+                  className="min-h-[42px] px-5 bg-white hover:bg-blue-50 border border-blue-200 text-blue-900 rounded-xl text-xs font-extrabold shadow-xs transition-colors whitespace-nowrap"
+                >
+                  Load More Promo Codes (+200){totalPromoCount ? ` · Showing ${recentPromoCodes.length} of ${totalPromoCount}` : ''}
+                </button>
+              </div>
+            )}
           </div>
-        )}
+          );
+        })()}
 
-        {/* Section 4: All Rides Ledger + Distance, Amounts, Promo Edits & Client Picked Up Status */}
-        {section === 'rides' && (
-          <div className="space-y-4">
-            <div>
-              <h2 className="text-lg font-extrabold text-blue-950">
-                Nakonde Rides, Distances & Amounts ({rides.length})
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Inspect every ride&apos;s distance (km), fare amount, promo code discount, and client pickup status. Admin can edit ride distances or amounts directly.
-              </p>
-            </div>
-            <div className="bg-white border border-blue-100 rounded-2xl overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-blue-50/70 border-b border-blue-100 text-blue-950">
-                  <tr>
-                    <th className="py-3 px-4 font-bold">Customer</th>
-                    <th className="py-3 px-4 font-bold">Driver & Vehicle</th>
-                    <th className="py-3 px-4 font-bold">Route (Nakonde)</th>
-                    <th className="py-3 px-4 font-bold text-right">Distance</th>
-                    <th className="py-3 px-4 font-bold text-right">Amount / Promo</th>
-                    <th className="py-3 px-4 font-bold">Client Pickup</th>
-                    <th className="py-3 px-4 font-bold">Pay / Rating</th>
-                    <th className="py-3 px-4 font-bold text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-blue-50">
-                  {rides.map((r) => {
-                    const isPickedUp =
-                      r.status === 'in_progress' ||
-                      (r.pickedUpAt && r.pickedUpAt > 0) ||
-                      r.status === 'completed';
-                    const isEditing = editingRideId === r.id;
+        {/* Section 4: All Rides & Pickups Ledger (Confirmed/Completed Keeper, Dual Faces, Exact Ended Point & Full Delete) */}
+        {isTopAdmin && activeSection === 'rides' && (() => {
+          const activeRidesCount = rides.filter(
+            (r) => r.status !== 'completed' && r.status !== 'cancelled'
+          ).length;
+          const completedRidesCount = rides.filter((r) => r.status === 'completed').length;
+          const cancelledRidesCount = rides.filter((r) => r.status === 'cancelled').length;
+          const visibleRides = rides.filter((r) => {
+            if (rideFilter === 'active') return r.status !== 'completed' && r.status !== 'cancelled';
+            if (rideFilter === 'completed') return r.status === 'completed';
+            if (rideFilter === 'cancelled') return r.status === 'cancelled';
+            return true;
+          });
+          const inspectedRide = editingRideId
+            ? rides.find((r) => r.id === editingRideId) || null
+            : null;
+          const inspectedDriver = inspectedRide?.driverId
+            ? drivers.find((d) => d.uid === inspectedRide.driverId)
+            : undefined;
 
-                    return (
-                      <tr key={r.id} className="hover:bg-blue-50/30">
-                        <td className="py-3 px-4">
-                          <div className="flex items-center gap-2">
-                            <img
-                              src={r.customerPhoto || DEFAULT_DRIVER_PHOTO}
-                              alt={r.customerName}
-                              referrerPolicy="no-referrer"
-                              className="w-7 h-7 rounded-full object-cover border border-blue-200 shrink-0"
-                            />
-                            <span className="font-semibold text-slate-900">{r.customerName}</span>
+          return (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-extrabold text-blue-950">
+                    Rides &amp; Pickups Ledger ({rides.length})
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Confirmed &amp; completed rides are kept with both Passenger &amp; Driver faces, exact place where each ride ended, duration, and payment. Click Edit &amp; Details to inspect the exact last point on the map or delete any ride record.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-1 p-1 bg-blue-100/70 rounded-xl">
+                    {(
+                      [
+                        { id: 'all', label: `All (${rides.length})` },
+                        { id: 'active', label: `Live (${activeRidesCount})` },
+                        { id: 'completed', label: `Completed (${completedRidesCount})` },
+                        { id: 'cancelled', label: `Cancelled (${cancelledRidesCount})` },
+                      ] as const
+                    ).map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setRideFilter(tab.id)}
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+                          rideFilter === tab.id ? 'bg-blue-700 text-white shadow-sm' : 'text-blue-900'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {cancelledRidesCount > 0 && (
+                    confirmDeleteAllCancelled ? (
+                      <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-xl px-2.5 py-1">
+                        <button
+                          type="button"
+                          disabled={deletingCancelledBatch}
+                          onClick={() => void handleDeleteAllCancelledRides()}
+                          className="px-2.5 py-1 bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white rounded-lg text-xs font-extrabold inline-flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          {deletingCancelledBatch
+                            ? 'Deleting...'
+                            : `Confirm Delete ${cancelledRidesCount}`}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteAllCancelled(false)}
+                          className="px-2 py-1 text-xs font-bold text-slate-600 hover:text-slate-900"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteAllCancelled(true)}
+                        className="px-3 py-2 bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Delete All Cancelled ({cancelledRidesCount})
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+
+              {/* Expanded Ride Edit, Dual Faces & Exact Last Point Where Ride Ended Panel */}
+              {inspectedRide && (() => {
+                const hasRecordedEndCoords =
+                  typeof inspectedRide.endedLat === 'number' &&
+                  Number.isFinite(inspectedRide.endedLat) &&
+                  typeof inspectedRide.endedLng === 'number' &&
+                  Number.isFinite(inspectedRide.endedLng);
+                const resolvedEndLat = hasRecordedEndCoords
+                  ? (inspectedRide.endedLat as number)
+                  : inspectedRide.dropoffLat;
+                const resolvedEndLng = hasRecordedEndCoords
+                  ? (inspectedRide.endedLng as number)
+                  : inspectedRide.dropoffLng;
+                const resolvedEndName =
+                  inspectedRide.endedLocationName || inspectedRide.dropoffName;
+                const inspectedDriverFace =
+                  inspectedRide.driverPhoto ||
+                  inspectedDriver?.driverPhoto ||
+                  DEFAULT_DRIVER_PHOTO;
+                const inspectedDuration = formatRideDurationLabel(inspectedRide, nowMs);
+
+                return (
+                  <div className="bg-white border-2 border-blue-600 rounded-2xl p-4 sm:p-5 shadow-md space-y-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3 border-b border-blue-100 pb-3">
+                      <div>
+                        <div className="inline-flex items-center gap-2">
+                          <span className="text-xs font-extrabold uppercase tracking-wider px-2 py-0.5 rounded bg-blue-100 text-blue-900">
+                            Ride Inspector &amp; Editor
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-500">
+                            ID: {inspectedRide.id.slice(0, 10)}
+                          </span>
+                        </div>
+                        <h3 className="text-base font-extrabold text-blue-950 mt-1">
+                          {inspectedRide.pickupName} → {resolvedEndName}
+                        </h3>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setEditingRideId(null)}
+                        className="px-3 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 inline-flex items-center gap-1"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        Close Details
+                      </button>
+                    </div>
+
+                    {/* Two Faces (Passenger + Driver) */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div className="flex items-center gap-3.5 p-3.5 rounded-2xl bg-blue-50/60 border border-blue-200">
+                        <img
+                          src={inspectedRide.customerPhoto || DEFAULT_DRIVER_PHOTO}
+                          alt={inspectedRide.customerName}
+                          referrerPolicy="no-referrer"
+                          className="w-16 h-16 rounded-2xl object-cover border-2 border-blue-500 shrink-0 shadow-sm"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-[10px] font-extrabold uppercase tracking-wider text-blue-700">
+                            Passenger (Picked Up)
                           </div>
-                        </td>
-                        <td className="py-3 px-4 text-slate-700">
+                          <div className="text-sm font-extrabold text-slate-950 truncate">
+                            {inspectedRide.customerName}
+                          </div>
+                          <div className="text-xs font-mono text-slate-600 mt-0.5">
+                            {inspectedRide.customerPhone || 'No phone saved'}
+                          </div>
+                          {inspectedRide.rating > 0 && (
+                            <div className="text-[11px] font-bold text-amber-700 mt-1">
+                              Rated Driver: {inspectedRide.rating}★
+                              {inspectedRide.ratingComment ? ` — “${inspectedRide.ratingComment}”` : ''}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-3.5 p-3.5 rounded-2xl bg-emerald-50/60 border border-emerald-200">
+                        {inspectedRide.driverId ? (
+                          <img
+                            src={inspectedDriverFace}
+                            alt={inspectedRide.driverName || 'Driver'}
+                            referrerPolicy="no-referrer"
+                            className="w-16 h-16 rounded-2xl object-cover border-2 border-emerald-500 shrink-0 shadow-sm"
+                          />
+                        ) : (
+                          <div className="w-16 h-16 rounded-2xl bg-slate-100 border border-slate-300 flex items-center justify-center text-xs font-bold text-slate-400 shrink-0">
+                            None
+                          </div>
+                        )}
+                        <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
-                            <span className="font-semibold">{r.driverName || 'Unassigned'}</span>
-                            {r.driverId && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 font-bold uppercase">
-                                {r.driverVehicleType === 'truck'
-                                  ? 'Truck'
-                                  : r.driverVehicleType === 'motorcycle'
-                                    ? 'Moto'
-                                    : 'Car'}
+                            <span className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-700">
+                              Driver Assigned
+                            </span>
+                            {inspectedRide.driverId && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 font-extrabold uppercase">
+                                {formatVehicleTypeLabel(inspectedRide.driverVehicleType)}
                               </span>
                             )}
                           </div>
-                        </td>
-                        <td className="py-3 px-4 text-slate-700">
-                          {r.pickupName} → {r.dropoffName}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono font-bold tabular-nums text-blue-900">
-                          {isEditing ? (
-                            <input
-                              type="number"
-                              step="0.1"
-                              min={0}
-                              max={50}
-                              value={rideEditDraft.distanceKm}
-                              onChange={(e) =>
-                                setRideEditDraft((prev) => ({
-                                  ...prev,
-                                  distanceKm: Number(e.target.value),
-                                }))
-                              }
-                              className="w-16 px-1.5 py-1 border border-blue-300 rounded text-right bg-white"
-                            />
-                          ) : (
-                            `${r.distanceKm} km`
+                          <div className="text-sm font-extrabold text-slate-950 truncate">
+                            {inspectedRide.driverName || 'Unassigned'}
+                          </div>
+                          <div className="text-xs font-mono text-slate-600 mt-0.5">
+                            {inspectedRide.driverPhone || '—'}
+                            {inspectedRide.driverPlate ? ` · ${inspectedRide.driverPlate}` : ''}
+                          </div>
+                          {inspectedRide.driverCar && (
+                            <div className="text-[11px] text-slate-500 truncate">
+                              {inspectedRide.driverCar}
+                            </div>
                           )}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono font-bold tabular-nums text-blue-950">
-                          {isEditing ? (
-                            <div className="flex flex-col items-end gap-1">
-                              <input
-                                type="number"
-                                min={0}
-                                max={2000}
-                                value={rideEditDraft.priceZmw}
-                                onChange={(e) =>
-                                  setRideEditDraft((prev) => ({
-                                    ...prev,
-                                    priceZmw: Number(e.target.value),
-                                  }))
-                                }
-                                className="w-20 px-1.5 py-1 border border-blue-300 rounded text-right bg-white"
-                              />
-                              {r.promoCode && (
-                                <input
-                                  type="number"
-                                  min={0}
-                                  max={500}
-                                  value={rideEditDraft.promoDiscountZmw}
-                                  onChange={(e) =>
-                                    setRideEditDraft((prev) => ({
-                                      ...prev,
-                                      promoDiscountZmw: Number(e.target.value),
-                                    }))
-                                  }
-                                  title="Promo discount (K)"
-                                  className="w-20 px-1.5 py-1 border border-emerald-300 rounded text-right bg-white text-[11px]"
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Exact Last Point Where Ride Ended + Interactive Map */}
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                      <div className="lg:col-span-5 space-y-3">
+                        <div className="rounded-2xl bg-emerald-50 border border-emerald-300 p-3.5 space-y-2">
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold text-emerald-900">
+                            <MapPin className="w-4 h-4 text-emerald-700 shrink-0" />
+                            Exact Last Point Where Ride Ended
+                          </div>
+                          <div className="text-sm font-extrabold text-slate-950">
+                            {resolvedEndName}
+                          </div>
+                          <div className="text-[11px] font-mono tabular-nums text-emerald-900 bg-white/80 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+                            GPS: {resolvedEndLat.toFixed(6)}, {resolvedEndLng.toFixed(6)}
+                            {hasRecordedEndCoords ? ' (Live Completion GPS)' : ' (Planned Dropoff Pin)'}
+                          </div>
+                          <div className="grid grid-cols-2 gap-2 pt-1 text-[11px]">
+                            <div className="bg-white/80 rounded-lg p-2 border border-emerald-100">
+                              <div className="text-slate-500 font-semibold">Pickup Point</div>
+                              <div className="font-bold text-slate-900 truncate" title={inspectedRide.pickupName}>
+                                {inspectedRide.pickupName}
+                              </div>
+                              <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                                {inspectedRide.pickupLat.toFixed(5)}, {inspectedRide.pickupLng.toFixed(5)}
+                              </div>
+                            </div>
+                            <div className="bg-white/80 rounded-lg p-2 border border-emerald-100">
+                              <div className="text-slate-500 font-semibold">Booked Dropoff</div>
+                              <div className="font-bold text-slate-900 truncate" title={inspectedRide.dropoffName}>
+                                {inspectedRide.dropoffName}
+                              </div>
+                              <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                                {inspectedRide.dropoffLat.toFixed(5)}, {inspectedRide.dropoffLng.toFixed(5)}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3.5 text-xs space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-500 font-semibold">Trip Duration</span>
+                            <span className="font-extrabold font-mono text-blue-950">
+                              {inspectedDuration.primary} ({inspectedRide.distanceKm} km)
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-500 font-semibold">Picked Up At</span>
+                            <span className="font-mono font-bold text-slate-800">
+                              {inspectedRide.pickedUpAt && inspectedRide.pickedUpAt > 0
+                                ? new Date(inspectedRide.pickedUpAt).toLocaleString()
+                                : 'Not recorded'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-500 font-semibold">Completed / Ended At</span>
+                            <span className="font-mono font-bold text-emerald-800">
+                              {inspectedRide.completedAt && inspectedRide.completedAt > 0
+                                ? new Date(inspectedRide.completedAt).toLocaleString()
+                                : 'Not completed yet'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-500 font-semibold">Customer Payment</span>
+                            <span className="font-extrabold font-mono text-blue-950">
+                              K{inspectedRide.priceZmw} ·{' '}
+                              {inspectedRide.paidMarkedByDriver
+                                ? `PAID (${inspectedRide.paymentMethod.toUpperCase()})`
+                                : inspectedRide.status === 'cancelled'
+                                  ? 'CANCELLED'
+                                  : 'UNPAID'}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="lg:col-span-7 flex flex-col gap-2">
+                        <div className="text-xs font-extrabold text-blue-950 flex items-center justify-between">
+                          <span>Map Pin: Blue (Pickup) → Green (Last Point Ride Ended)</span>
+                          <span className="text-[11px] font-mono text-emerald-700">
+                            {resolvedEndName}
+                          </span>
+                        </div>
+                        <div className="h-[270px] rounded-2xl overflow-hidden border border-blue-200">
+                          <NakondeMap
+                            userLocation={null}
+                            pickup={{
+                              name: inspectedRide.pickupName,
+                              lat: inspectedRide.pickupLat,
+                              lng: inspectedRide.pickupLng,
+                            }}
+                            dropoff={{
+                              name: `Ended: ${resolvedEndName}`,
+                              lat: resolvedEndLat,
+                              lng: resolvedEndLng,
+                            }}
+                            onlineDrivers={[]}
+                            focusTarget={{ lat: resolvedEndLat, lng: resolvedEndLng }}
+                            showAllLandmarks={true}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Editable Ride Fields + Save / Delete Controls */}
+                    <div className="border-t border-blue-100 pt-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                      <label className="block">
+                        <span className="text-[11px] font-bold text-slate-600">
+                          Ended Place Label
+                        </span>
+                        <input
+                          type="text"
+                          maxLength={160}
+                          value={rideEditDraft.endedLocationName}
+                          onChange={(e) =>
+                            setRideEditDraft((prev) => ({
+                              ...prev,
+                              endedLocationName: e.target.value,
+                            }))
+                          }
+                          placeholder={resolvedEndName}
+                          className="mt-1 w-full px-3 py-2 border border-blue-200 rounded-xl text-xs font-semibold bg-white"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="text-[11px] font-bold text-slate-600">
+                          Distance (km)
+                        </span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={0}
+                          max={500}
+                          value={rideEditDraft.distanceKm}
+                          onChange={(e) =>
+                            setRideEditDraft((prev) => ({
+                              ...prev,
+                              distanceKm: Number(e.target.value),
+                            }))
+                          }
+                          className="mt-1 w-full px-3 py-2 border border-blue-200 rounded-xl text-xs font-mono font-bold bg-white"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="text-[11px] font-bold text-slate-600">
+                          Fare / Amount Paid (K)
+                        </span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={10000}
+                          value={rideEditDraft.priceZmw}
+                          onChange={(e) =>
+                            setRideEditDraft((prev) => ({
+                              ...prev,
+                              priceZmw: Number(e.target.value),
+                            }))
+                          }
+                          className="mt-1 w-full px-3 py-2 border border-blue-200 rounded-xl text-xs font-mono font-bold bg-white"
+                        />
+                      </label>
+                      {inspectedRide.promoCode ? (
+                        <label className="block">
+                          <span className="text-[11px] font-bold text-emerald-700">
+                            Promo Discount (K) · {inspectedRide.promoCode}
+                          </span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={2000}
+                            value={rideEditDraft.promoDiscountZmw}
+                            onChange={(e) =>
+                              setRideEditDraft((prev) => ({
+                                ...prev,
+                                promoDiscountZmw: Number(e.target.value),
+                              }))
+                            }
+                            className="mt-1 w-full px-3 py-2 border border-emerald-300 rounded-xl text-xs font-mono font-bold bg-white"
+                          />
+                        </label>
+                      ) : (
+                        <div className="flex items-end">
+                          <div className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-500">
+                            No promo code used on this trip.
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleSaveRideEdit(inspectedRide)}
+                          className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5"
+                        >
+                          <Check className="w-4 h-4" />
+                          Save Ride Changes
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingRideId(null)}
+                          className="px-3.5 py-2 border border-blue-200 hover:bg-blue-50 text-slate-700 rounded-xl text-xs font-bold"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+
+                      {confirmDeleteRideId === inspectedRide.id ? (
+                        <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-xl px-2.5 py-1">
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteRide(inspectedRide)}
+                            className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-extrabold inline-flex items-center gap-1"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Confirm Delete Ride
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteRideId(null)}
+                            className="px-2 py-1 text-xs font-bold text-slate-600"
+                          >
+                            No
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteRideId(inspectedRide.id)}
+                          className="px-3.5 py-2 bg-red-50 hover:bg-red-600 text-red-700 hover:text-white border border-red-200 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Delete Ride Record
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div className="bg-white border border-blue-100 rounded-2xl overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-blue-50/70 border-b border-blue-100 text-blue-950">
+                    <tr>
+                      <th className="py-3 px-4 font-bold">Passenger &amp; Driver (Two Faces &amp; Names)</th>
+                      <th className="py-3 px-4 font-bold">Pickup → Ended Place</th>
+                      <th className="py-3 px-4 font-bold text-right">Duration &amp; Distance</th>
+                      <th className="py-3 px-4 font-bold text-right">Amount Paid</th>
+                      <th className="py-3 px-4 font-bold">Ride Status</th>
+                      <th className="py-3 px-4 font-bold text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-blue-50">
+                    {visibleRides.map((r) => {
+                      const isPickedUp =
+                        r.status === 'in_progress' ||
+                        (r.pickedUpAt && r.pickedUpAt > 0) ||
+                        r.status === 'completed';
+                      const isSelectedForEdit = editingRideId === r.id;
+                      const matchingDriver = r.driverId
+                        ? drivers.find((d) => d.uid === r.driverId)
+                        : undefined;
+                      const driverFaceUrl =
+                        r.driverPhoto || matchingDriver?.driverPhoto || DEFAULT_DRIVER_PHOTO;
+                      const durationInfo = formatRideDurationLabel(r, nowMs);
+                      const endedPlaceLabel = r.endedLocationName || r.dropoffName;
+                      const hasExactEndGps =
+                        typeof r.endedLat === 'number' &&
+                        Number.isFinite(r.endedLat) &&
+                        typeof r.endedLng === 'number' &&
+                        Number.isFinite(r.endedLng);
+
+                      return (
+                        <tr
+                          key={r.id}
+                          className={`hover:bg-blue-50/30 ${
+                            isSelectedForEdit
+                              ? 'bg-blue-50/70'
+                              : r.status === 'cancelled'
+                                ? 'bg-red-50/20'
+                                : r.status === 'completed'
+                                  ? 'bg-emerald-50/15'
+                                  : ''
+                          }`}
+                        >
+                          <td className="py-3 px-4">
+                            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                              {/* Passenger Face & Name */}
+                              <div className="flex items-center gap-2 min-w-[140px]">
+                                <img
+                                  src={r.customerPhoto || DEFAULT_DRIVER_PHOTO}
+                                  alt={r.customerName}
+                                  referrerPolicy="no-referrer"
+                                  className="w-10 h-10 rounded-full object-cover border-2 border-blue-400 shrink-0"
                                 />
+                                <div className="min-w-0">
+                                  <div className="text-[10px] font-bold uppercase text-blue-700">
+                                    Passenger
+                                  </div>
+                                  <div className="font-extrabold text-slate-900 truncate max-w-[130px]">
+                                    {r.customerName}
+                                  </div>
+                                  {r.customerPhone && (
+                                    <div className="text-[10px] text-slate-500 font-mono">
+                                      {r.customerPhone}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+
+                              <span className="hidden sm:inline text-slate-300 font-bold">↔</span>
+
+                              {/* Driver Face & Name */}
+                              <div className="flex items-center gap-2 min-w-[155px]">
+                                {r.driverId ? (
+                                  <img
+                                    src={driverFaceUrl}
+                                    alt={r.driverName || 'Driver'}
+                                    referrerPolicy="no-referrer"
+                                    className="w-10 h-10 rounded-full object-cover border-2 border-emerald-500 shrink-0"
+                                  />
+                                ) : (
+                                  <div className="w-10 h-10 rounded-full bg-slate-100 border border-slate-200 flex items-center justify-center text-[10px] font-bold text-slate-400 shrink-0">
+                                    —
+                                  </div>
+                                )}
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1">
+                                    <span className="text-[10px] font-bold uppercase text-emerald-700">
+                                      Driver
+                                    </span>
+                                    {r.driverId && (
+                                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 font-extrabold uppercase">
+                                        {formatVehicleTypeLabel(r.driverVehicleType)}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="font-extrabold text-slate-900 truncate max-w-[140px]">
+                                    {r.driverName || 'Searching / Unassigned'}
+                                  </div>
+                                  {r.driverPlate && (
+                                    <div className="text-[10px] text-slate-500 font-mono">
+                                      {r.driverPlate}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+
+                          <td className="py-3 px-4 text-slate-700 max-w-[240px]">
+                            <div className="font-semibold text-slate-900">
+                              {r.pickupName} → {r.dropoffName}
+                            </div>
+                            {r.status === 'completed' && (
+                              <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-900 font-bold text-[10px]">
+                                <MapPin className="w-3 h-3 text-emerald-700 shrink-0" />
+                                <span className="truncate max-w-[190px]">
+                                  Ended at: {endedPlaceLabel}
+                                </span>
+                              </div>
+                            )}
+                            <div className="text-[10px] text-slate-500 mt-0.5 space-x-2">
+                              {r.pickedUpAt && r.pickedUpAt > 0 && (
+                                <span>
+                                  Picked:{' '}
+                                  {new Date(r.pickedUpAt).toLocaleTimeString([], {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })}
+                                </span>
+                              )}
+                              {r.completedAt && r.completedAt > 0 && (
+                                <span>
+                                  Ended:{' '}
+                                  {new Date(r.completedAt).toLocaleTimeString([], {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })}
+                                </span>
+                              )}
+                              {hasExactEndGps && (
+                                <span className="font-mono text-emerald-700">GPS Saved</span>
                               )}
                             </div>
-                          ) : (
+                          </td>
+
+                          <td className="py-3 px-4 text-right font-mono tabular-nums">
                             <div>
-                              <div>K{r.priceZmw}</div>
+                              <div className="font-extrabold text-blue-950 inline-flex items-center justify-end gap-1">
+                                <Clock className="w-3 h-3 text-blue-600" />
+                                {durationInfo.primary}
+                              </div>
+                              <div className="text-[10px] text-slate-500">
+                                {r.distanceKm} km
+                                {durationInfo.secondary ? ` · ${durationInfo.secondary}` : ''}
+                              </div>
+                            </div>
+                          </td>
+
+                          <td className="py-3 px-4 text-right font-mono tabular-nums">
+                            <div>
+                              <div className="text-sm font-extrabold text-blue-950">
+                                K{r.priceZmw}
+                              </div>
+                              <div className="text-[10px] font-bold">
+                                {r.paidMarkedByDriver ? (
+                                  <span className="text-emerald-700">
+                                    PAID · {r.paymentMethod.toUpperCase()}
+                                  </span>
+                                ) : r.status === 'cancelled' ? (
+                                  <span className="text-red-600">CANCELLED</span>
+                                ) : (
+                                  <span className="text-amber-700">UNPAID</span>
+                                )}
+                                {r.rating > 0 ? ` · ${r.rating}★` : ''}
+                              </div>
                               {r.promoCode && (
                                 <div className="text-[10px] font-bold text-emerald-700">
                                   {r.promoCode} (-K{r.promoDiscountZmw || 0})
                                 </div>
                               )}
                             </div>
-                          )}
-                        </td>
-                        <td className="py-3 px-4">
-                          {isPickedUp ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-bold">
-                              <RealIcon name="shield" alt="Picked up" className="w-4 h-4" />
-                              Client Picked Up
-                              {r.pickedUpAt && r.pickedUpAt > 0
-                                ? ` (${new Date(r.pickedUpAt).toLocaleTimeString([], {
-                                    hour: '2-digit',
-                                    minute: '2-digit',
-                                  })})`
-                                : ''}
-                            </span>
-                          ) : (
-                            <span className="font-bold uppercase text-blue-700">{r.status}</span>
-                          )}
-                        </td>
-                        <td className="py-3 px-4 font-mono text-slate-600">
-                          {r.paidMarkedByDriver ? r.paymentMethod.toUpperCase() : '—'} ·{' '}
-                          {r.rating > 0 ? `${r.rating}★` : 'Unrated'}
-                        </td>
-                        <td className="py-3 px-4 text-right">
-                          {isEditing ? (
-                            <div className="inline-flex items-center gap-1">
+                          </td>
+
+                          <td className="py-3 px-4">
+                            {r.status === 'completed' ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-extrabold text-[11px] whitespace-nowrap">
+                                <Check className="w-3 h-3" />
+                                COMPLETED
+                              </span>
+                            ) : r.status === 'cancelled' ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-100 text-red-800 font-extrabold text-[11px] whitespace-nowrap">
+                                <X className="w-3 h-3" />
+                                CANCELLED
+                              </span>
+                            ) : isPickedUp ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-100 text-sky-900 font-extrabold text-[11px] whitespace-nowrap">
+                                <RealIcon name="shield" alt="Picked up" className="w-3.5 h-3.5" />
+                                PICKED UP
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded bg-blue-50 text-blue-800 font-extrabold uppercase text-[10px] whitespace-nowrap">
+                                {r.status}
+                              </span>
+                            )}
+                          </td>
+
+                          <td className="py-3 px-4 text-right">
+                            <div className="inline-flex items-center justify-end gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => void handleSaveRideEdit(r)}
-                                className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[11px] font-bold"
+                                onClick={() => {
+                                  if (isSelectedForEdit) {
+                                    setEditingRideId(null);
+                                  } else {
+                                    setEditingRideId(r.id);
+                                    setRideEditDraft({
+                                      distanceKm: r.distanceKm || 0,
+                                      priceZmw: r.priceZmw || 0,
+                                      promoDiscountZmw: r.promoDiscountZmw || 0,
+                                      promoCommissionZmw: r.promoCommissionZmw || 0,
+                                      endedLocationName: r.endedLocationName || r.dropoffName || '',
+                                    });
+                                  }
+                                }}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-bold whitespace-nowrap ${
+                                  isSelectedForEdit
+                                    ? 'bg-blue-700 text-white'
+                                    : 'border border-blue-200 hover:bg-blue-50 text-blue-800'
+                                }`}
+                                title="Edit ride & inspect exact last end point"
                               >
-                                Save
+                                <Pencil className="w-3 h-3" />
+                                {isSelectedForEdit ? 'Viewing' : 'Edit & Details'}
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => setEditingRideId(null)}
-                                className="px-2 py-1 border border-blue-200 rounded text-[11px] font-bold text-slate-600"
-                              >
-                                Cancel
-                              </button>
+
+                              {confirmDeleteRideId === r.id ? (
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeleteRide(r)}
+                                    className="px-2 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-[11px] font-extrabold whitespace-nowrap"
+                                  >
+                                    Confirm
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteRideId(null)}
+                                    className="px-1.5 py-1 border border-slate-200 rounded text-[11px] font-bold text-slate-600"
+                                  >
+                                    No
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteRideId(r.id)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 bg-red-50 hover:bg-red-600 text-red-700 hover:text-white border border-red-200 rounded text-[11px] font-bold whitespace-nowrap transition-colors"
+                                  title="Delete ride record"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  Delete
+                                </button>
+                              )}
                             </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingRideId(r.id);
-                                setRideEditDraft({
-                                  distanceKm: r.distanceKm || 0,
-                                  priceZmw: r.priceZmw || 0,
-                                  promoDiscountZmw: r.promoDiscountZmw || 0,
-                                  promoCommissionZmw: r.promoCommissionZmw || 0,
-                                });
-                              }}
-                              className="inline-flex items-center gap-1 px-2 py-1 border border-blue-200 hover:bg-blue-50 rounded text-[11px] font-bold text-blue-800"
-                            >
-                              <Pencil className="w-3 h-3" />
-                              Edit
-                            </button>
-                          )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {visibleRides.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="py-8 text-center text-slate-500">
+                          No {rideFilter === 'all' ? '' : `${rideFilter} `}rides recorded yet.
                         </td>
                       </tr>
-                    );
-                  })}
-                  {rides.length === 0 && (
-                    <tr>
-                      <td colSpan={8} className="py-8 text-center text-slate-500">
-                        No rides recorded yet.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Section 5: Weekly Favorite Drivers Ranking & Dispatch Priority */}
-        {section === 'rankings' && (
+        {isTopAdmin && activeSection === 'rankings' && (
           <div className="space-y-4">
             <div>
               <h2 className="text-lg font-extrabold text-blue-950">
                 Weekly Favorite Drivers Ranking
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Ranked by weekly customer star average and completed rides. Top-ranked favorite drivers receive higher priority in Customer dispatch.
+                Ranked by weekly customer star average and completed rides. Expired weekly or monthly drivers can be kept for renewal or permanently deleted with confirmation.
               </p>
             </div>
 
@@ -2433,128 +4194,414 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                {weeklyRankings.map((rank, index) => (
-                  <div
-                    key={rank.driverId}
-                    className="bg-white border border-blue-100 rounded-2xl p-4 flex items-center justify-between gap-3"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div
-                        className={`w-8 h-8 rounded-xl flex items-center justify-center font-mono font-extrabold text-xs shrink-0 ${
-                          index === 0
-                            ? 'bg-blue-700 text-white'
-                            : index < 3
-                              ? 'bg-blue-100 text-blue-900'
-                              : 'bg-slate-100 text-slate-700'
-                        }`}
-                      >
-                        #{index + 1}
-                      </div>
-                      <img
-                        src={rank.photo}
-                        alt={rank.name}
-                        referrerPolicy="no-referrer"
-                        className="w-11 h-11 rounded-full object-cover border-2 border-blue-200 shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <h3 className="text-sm font-extrabold text-blue-950 truncate">
-                            {rank.name}
-                          </h3>
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 font-bold">
-                            {formatVehicleTypeLabel(rank.vehicleType)}
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-500 truncate">
-                          {rank.carModel} · <span className="font-mono">{rank.carPlate}</span>
-                        </p>
-                      </div>
-                    </div>
+                {weeklyRankings.map((rank, index) => {
+                  const matchedDrv = drivers.find((d) => d.uid === rank.driverId);
+                  const isDrvExpired = matchedDrv
+                    ? matchedDrv.status === 'blocked' ||
+                      matchedDrv.subscriptionStatus === 'expired' ||
+                      !isSubscriptionCurrentlyActive(
+                        matchedDrv.subscriptionStatus,
+                        matchedDrv.subscriptionEndDate,
+                        nowMs
+                      )
+                    : false;
 
-                    <div className="text-right shrink-0">
-                      <div className="inline-flex items-center gap-1 text-sm font-extrabold font-mono text-blue-800">
-                        <RealIcon name="star" alt="Rating" tile={false} className="w-5 h-5" />
-                        {rank.weeklyAvgRating.toFixed(2)}
+                  return (
+                    <div
+                      key={rank.driverId}
+                      className={`bg-white border rounded-2xl p-4 space-y-3 ${
+                        isDrvExpired ? 'border-red-200' : 'border-blue-100'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div
+                            className={`w-8 h-8 rounded-xl flex items-center justify-center font-mono font-extrabold text-xs shrink-0 ${
+                              index === 0
+                                ? 'bg-blue-700 text-white'
+                                : index < 3
+                                  ? 'bg-blue-100 text-blue-900'
+                                  : 'bg-slate-100 text-slate-700'
+                            }`}
+                          >
+                            #{index + 1}
+                          </div>
+                          <img
+                            src={rank.photo}
+                            alt={rank.name}
+                            referrerPolicy="no-referrer"
+                            className="w-11 h-11 rounded-full object-cover border-2 border-blue-200 shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <h3 className="text-sm font-extrabold text-blue-950 truncate">
+                                {rank.name}
+                              </h3>
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 font-bold">
+                                {formatVehicleTypeLabel(rank.vehicleType)}
+                              </span>
+                              {isDrvExpired && (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-100 text-red-800 font-extrabold uppercase">
+                                  Expired
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs text-slate-500 truncate">
+                              {rank.carModel} · <span className="font-mono">{rank.carPlate}</span>
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="text-right shrink-0">
+                          <div className="inline-flex items-center gap-1 text-sm font-extrabold font-mono text-blue-800">
+                            <RealIcon name="star" alt="Rating" tile={false} className="w-5 h-5" />
+                            {rank.weeklyAvgRating.toFixed(2)}
+                          </div>
+                          <div className="text-[11px] font-semibold text-slate-500 font-mono">
+                            {rank.weeklyRides} weekly trip{rank.weeklyRides === 1 ? '' : 's'}
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-[11px] font-semibold text-slate-500 font-mono">
-                        {rank.weeklyRides} weekly trip{rank.weeklyRides === 1 ? '' : 's'}
-                      </div>
+
+                      {matchedDrv && (
+                        <div className="flex items-center justify-between gap-2 pt-2 border-t border-blue-50">
+                          <span className="text-[11px] text-slate-500">
+                            {isDrvExpired
+                              ? 'Subscription expired — keep or delete driver'
+                              : 'Active weekly/monthly driver'}
+                          </span>
+                          {confirmDeleteDriverId === matchedDrv.uid ? (
+                            <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-lg px-2 py-1">
+                              <button
+                                type="button"
+                                disabled={deletingDriverId === matchedDrv.uid}
+                                onClick={() => void handleDeleteDriver(matchedDrv)}
+                                className="px-2 py-1 bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white rounded text-[11px] font-extrabold whitespace-nowrap"
+                              >
+                                {deletingDriverId === matchedDrv.uid ? 'Deleting...' : 'Confirm Delete'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteDriverId(null)}
+                                className="px-1.5 py-1 text-[11px] font-bold text-slate-600"
+                              >
+                                Keep
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteDriverId(matchedDrv.uid)}
+                              className="px-2.5 py-1 bg-red-50 hover:bg-red-600 text-red-700 hover:text-white border border-red-200 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Delete Driver
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
         )}
 
-        {/* Section 6: Unauthorized Admin Login Security Alerts */}
-        {section === 'alerts' && (
-          <div className="space-y-4">
-            <div>
-              <h2 className="text-lg font-extrabold text-blue-950">
-                Admin Security Alerts ({adminAlerts.length})
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Any non-admin Google account that attempts to open the B-Express Admin Panel is automatically rejected and logged here.
-              </p>
-            </div>
+        {/* Section 6: Customer Logins, Security Login Alerts & Admin Access Requests (With Delete Provisions) */}
+        {isTopAdmin && activeSection === 'alerts' && (() => {
+          const searchTerm = customerLoginSearch.trim().toLowerCase();
+          const filteredCustomers = searchTerm
+            ? customers.filter(
+                (c) =>
+                  (c.name || '').toLowerCase().includes(searchTerm) ||
+                  (c.email || '').toLowerCase().includes(searchTerm) ||
+                  (c.phone || '').toLowerCase().includes(searchTerm)
+              )
+            : customers;
 
-            {adminAlerts.length === 0 ? (
-              <div className="bg-white border border-blue-100 rounded-2xl p-8 text-center text-sm text-slate-500">
-                No unauthorized Admin login attempts recorded.
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {adminAlerts.map((alert) => (
-                  <div
-                    key={alert.id}
-                    className={`bg-white rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 border ${
-                      alert.read ? 'border-blue-100 opacity-80' : 'border-red-300 bg-red-50/30'
-                    }`}
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <img
-                        src={alert.photoUrl || DEFAULT_DRIVER_PHOTO}
-                        alt={alert.name}
-                        referrerPolicy="no-referrer"
-                        className="w-10 h-10 rounded-full object-cover border border-red-200 shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <div className="text-sm font-extrabold text-slate-900 truncate">
-                          {alert.name} (<span className="font-mono text-xs">{alert.email}</span>)
-                        </div>
-                        <div className="text-xs text-red-700 font-semibold">{alert.reason}</div>
-                      </div>
-                    </div>
+          return (
+            <div className="space-y-6">
+              {/* Part A: Security Login Alerts & Admin Access Requests */}
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-lg font-extrabold text-blue-950">
+                      Security Login Alerts &amp; Admin Requests ({adminAlerts.length})
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Unauthorized Admin login attempts and Sub-Admin helper requests. Top Admin can delete individual alerts or clear all.
+                    </p>
+                  </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
-                      {!alert.read && (
+                  {adminAlerts.length > 0 && (
+                    confirmClearAllAlerts ? (
+                      <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-xl px-2.5 py-1">
                         <button
                           type="button"
-                          onClick={() => handleMarkAlertRead(alert.id)}
-                          className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold rounded-lg"
+                          disabled={clearingAllAlerts}
+                          onClick={() => void handleClearAllAlerts()}
+                          className="px-2.5 py-1 bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white rounded-lg text-xs font-extrabold inline-flex items-center gap-1 whitespace-nowrap"
                         >
-                          Mark Read
+                          <Trash2 className="w-3.5 h-3.5" />
+                          {clearingAllAlerts ? 'Deleting...' : `Confirm Delete All (${adminAlerts.length})`}
                         </button>
-                      )}
+                        <button
+                          type="button"
+                          onClick={() => setConfirmClearAllAlerts(false)}
+                          className="px-2 py-1 text-xs font-bold text-slate-600 hover:text-slate-900"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
                       <button
                         type="button"
-                        onClick={() => handleDeleteAlert(alert.id)}
-                        className="p-2 text-red-600 hover:bg-red-50 rounded-lg"
-                        title="Delete alert"
+                        onClick={() => setConfirmClearAllAlerts(true)}
+                        className="px-3 py-2 bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap"
                       >
-                        <Trash2 className="w-4 h-4" />
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Delete All Alerts ({adminAlerts.length})
                       </button>
-                    </div>
+                    )
+                  )}
+                </div>
+
+                {adminAlerts.length === 0 ? (
+                  <div className="bg-white border border-blue-100 rounded-2xl p-8 text-center text-sm text-slate-500">
+                    No security alerts or admin access requests recorded.
                   </div>
-                ))}
+                ) : (
+                  <div className="space-y-3">
+                    {adminAlerts.map((alert) => {
+                      const isAccessRequest =
+                        alert.alertType === 'admin_request' ||
+                        alert.reason.toLowerCase().includes('admin access request');
+                      const alertEmailLower = (alert.email || '').trim().toLowerCase();
+                      const alreadySubAdmin = subAdmins.some(
+                        (sa) => sa.email.toLowerCase() === alertEmailLower
+                      );
+                      const isMainAdminEmail = alertEmailLower === MAIN_ADMIN_EMAIL.toLowerCase();
+
+                      return (
+                        <div
+                          key={alert.id}
+                          className={`bg-white rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 border ${
+                            isAccessRequest
+                              ? alert.read
+                                ? 'border-blue-200 bg-blue-50/20'
+                                : 'border-amber-400 bg-amber-50/40'
+                              : alert.read
+                                ? 'border-blue-100 opacity-80'
+                                : 'border-red-300 bg-red-50/30'
+                          }`}
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <img
+                              src={alert.photoUrl || DEFAULT_DRIVER_PHOTO}
+                              alt={alert.name}
+                              referrerPolicy="no-referrer"
+                              className={`w-10 h-10 rounded-full object-cover border-2 shrink-0 ${
+                                isAccessRequest ? 'border-amber-400' : 'border-red-200'
+                              }`}
+                            />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="text-sm font-extrabold text-slate-900 truncate">
+                                  {alert.name} (<span className="font-mono text-xs">{alert.email}</span>)
+                                </span>
+                                <span
+                                  className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded ${
+                                    isAccessRequest
+                                      ? 'bg-amber-100 text-amber-900'
+                                      : 'bg-red-100 text-red-800'
+                                  }`}
+                                >
+                                  {isAccessRequest ? 'Admin Request' : 'Unauthorized Attempt'}
+                                </span>
+                                {alreadySubAdmin && (
+                                  <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                                    Sub-Admin Active
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                className={`text-xs font-semibold mt-0.5 ${
+                                  isAccessRequest ? 'text-amber-900' : 'text-red-700'
+                                }`}
+                              >
+                                {alert.reason}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {!alreadySubAdmin && !isMainAdminEmail && (
+                              <button
+                                type="button"
+                                disabled={savingSubAdmin}
+                                onClick={() =>
+                                  void handleAddSubAdmin(alert.email, alert.name, alert.id)
+                                }
+                                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-extrabold rounded-lg inline-flex items-center gap-1 whitespace-nowrap"
+                              >
+                                <UserPlus className="w-3.5 h-3.5" />
+                                Approve as Sub-Admin (Subs Only)
+                              </button>
+                            )}
+                            {!alert.read && (
+                              <button
+                                type="button"
+                                onClick={() => handleMarkAlertRead(alert.id)}
+                                className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold rounded-lg whitespace-nowrap"
+                              >
+                                Mark Read
+                              </button>
+                            )}
+                            {confirmDeleteAlertId === alert.id ? (
+                              <div className="inline-flex items-center gap-1 bg-red-50 border border-red-200 rounded-lg px-2 py-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConfirmDeleteAlertId(null);
+                                    void handleDeleteAlert(alert.id);
+                                  }}
+                                  className="px-2 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-[11px] font-extrabold"
+                                >
+                                  Confirm
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteAlertId(null)}
+                                  className="px-1.5 py-1 text-[11px] font-bold text-slate-600"
+                                >
+                                  No
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteAlertId(alert.id)}
+                                className="px-2.5 py-1.5 text-red-700 bg-red-50 hover:bg-red-600 hover:text-white border border-red-200 rounded-lg text-xs font-bold inline-flex items-center gap-1 transition-colors"
+                                title="Delete alert"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                Delete
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-            )}
-          </div>
-        )}
+
+              {/* Part B: Registered Customer Logins Management */}
+              <div className="space-y-3 pt-2 border-t border-blue-100">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-lg font-extrabold text-blue-950">
+                      Registered Customer Logins ({customers.length})
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Signed-in passenger login profiles stored in B-Express Nakonde. Top Admin can delete any customer login profile from the system.
+                    </p>
+                  </div>
+                  <div className="relative w-full sm:w-64">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={customerLoginSearch}
+                      onChange={(e) => setCustomerLoginSearch(e.target.value)}
+                      placeholder="Search name, email or phone..."
+                      className="w-full pl-8 pr-3 py-2 bg-white border border-blue-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+                </div>
+
+                {filteredCustomers.length === 0 ? (
+                  <div className="bg-white border border-blue-100 rounded-2xl p-8 text-center text-sm text-slate-500">
+                    {customers.length === 0
+                      ? 'No customer login profiles registered yet.'
+                      : 'No customer login profiles match your search.'}
+                  </div>
+                ) : (
+                  <div className="bg-white border border-blue-100 rounded-2xl overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-blue-50/70 border-b border-blue-100 text-blue-950">
+                        <tr>
+                          <th className="py-3 px-4 font-bold">Customer Face &amp; Name</th>
+                          <th className="py-3 px-4 font-bold">Login Email</th>
+                          <th className="py-3 px-4 font-bold">Phone</th>
+                          <th className="py-3 px-4 font-bold text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-blue-50">
+                        {filteredCustomers.map((cust) => (
+                          <tr key={cust.uid} className="hover:bg-blue-50/30">
+                            <td className="py-3 px-4">
+                              <div className="flex items-center gap-2.5">
+                                <img
+                                  src={cust.photoUrl || DEFAULT_DRIVER_PHOTO}
+                                  alt={cust.name}
+                                  referrerPolicy="no-referrer"
+                                  className="w-9 h-9 rounded-full object-cover border-2 border-blue-300 shrink-0"
+                                />
+                                <div className="font-extrabold text-slate-900">
+                                  {cust.name || 'Customer'}
+                                </div>
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 font-mono text-slate-700">
+                              {cust.email}
+                            </td>
+                            <td className="py-3 px-4 font-mono text-slate-600">
+                              {cust.phone || '—'}
+                            </td>
+                            <td className="py-3 px-4 text-right">
+                              {confirmDeleteCustomerUid === cust.uid ? (
+                                <div className="inline-flex items-center gap-1 bg-red-50 border border-red-200 rounded-lg px-2 py-1">
+                                  <button
+                                    type="button"
+                                    disabled={deletingCustomerUid === cust.uid}
+                                    onClick={() => void handleDeleteCustomer(cust)}
+                                    className="px-2 py-1 bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white rounded text-[11px] font-extrabold whitespace-nowrap"
+                                  >
+                                    {deletingCustomerUid === cust.uid ? 'Deleting...' : 'Confirm Delete'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteCustomerUid(null)}
+                                    className="px-1.5 py-1 text-[11px] font-bold text-slate-600"
+                                  >
+                                    No
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteCustomerUid(cust.uid)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-red-50 hover:bg-red-600 text-red-700 hover:text-white border border-red-200 rounded-lg text-[11px] font-bold whitespace-nowrap transition-colors"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  Delete Login
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Section 7: Separate Vehicles vs Motorbikes Rates, Peak Hours (+5%) & Subscription Plans */}
-        {section === 'pricing' && (() => {
+        {isTopAdmin && activeSection === 'pricing' && (() => {
           const peakNowActive = isPeakHourActive(priceDraft, nowMs);
           const peakPct = priceDraft.peakSurchargePercent ?? 5;
           const carCategories = RIDE_CATEGORIES.filter((c) => c.vehicleType === 'car');
@@ -3146,7 +5193,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
         })()}
 
         {/* Section 7B: Full App Controls CMS (Buttons, Intro, Home, Promotions & Feature Access) */}
-        {section === 'app_controls' && (
+        {isTopAdmin && activeSection === 'app_controls' && (
           <form
             onSubmit={handleSaveAppConfig}
             className="bg-white border border-blue-100 rounded-2xl p-5 sm:p-6 max-w-3xl space-y-6"
@@ -3357,47 +5404,179 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
           </form>
         )}
 
-        {/* Section 8: Sole Authorized Admin */}
-        {section === 'admins' && (
-          <div className="bg-white border border-blue-100 rounded-2xl p-5 sm:p-6 max-w-xl space-y-5">
-            <div>
-              <h2 className="text-lg font-extrabold text-blue-950">Sole Authorized Admin &amp; Contact</h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Only <span className="font-mono font-bold text-blue-900">{MAIN_ADMIN_EMAIL}</span> is authorized to access this Admin Panel. No additional admin emails can be added.
-              </p>
-            </div>
+        {/* Section 8: Single Top Admin & Sub-Admins (Subscriptions Approval Only) */}
+        {isTopAdmin && activeSection === 'admins' && (
+          <div className="space-y-5 max-w-2xl">
+            {/* Sole Top Admin Card */}
+            <div className="bg-white border border-blue-100 rounded-2xl p-5 sm:p-6 space-y-4">
+              <div>
+                <h2 className="text-lg font-extrabold text-blue-950">
+                  Top Admin (Strictly One) &amp; Contact
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  There is strictly one Top Admin (<span className="font-mono font-bold text-blue-900">{MAIN_ADMIN_EMAIL}</span>) with full system control. No second Top Admin can be added.
+                </p>
+              </div>
 
-            <div className="border border-blue-200 bg-blue-50/40 rounded-xl px-4 py-3.5 flex items-center justify-between text-xs">
-              <div className="flex items-center gap-2.5">
-                <Mail className="w-4 h-4 text-blue-700 shrink-0" />
-                <div>
-                  <div className="font-mono font-extrabold text-blue-950">{MAIN_ADMIN_EMAIL}</div>
-                  <div className="text-[11px] text-emerald-700 font-bold">
-                    Sole Super Admin · Locked in Security Rules
+              <div className="border border-blue-200 bg-blue-50/40 rounded-xl px-4 py-3.5 flex items-center justify-between text-xs">
+                <div className="flex items-center gap-2.5">
+                  <Mail className="w-4 h-4 text-blue-700 shrink-0" />
+                  <div>
+                    <div className="font-mono font-extrabold text-blue-950">{MAIN_ADMIN_EMAIL}</div>
+                    <div className="text-[11px] text-emerald-700 font-bold">
+                      Sole Top Admin · Full Access · Locked in Security Rules
+                    </div>
                   </div>
                 </div>
+                <RealIcon name="shield" alt="Verified" className="w-6 h-6 shrink-0" />
               </div>
-              <RealIcon name="shield" alt="Verified" className="w-6 h-6 shrink-0" />
-            </div>
 
-            <div className="border border-blue-200 bg-white rounded-xl px-4 py-3.5 flex items-center justify-between text-xs">
-              <div className="flex items-center gap-2.5">
-                <RealIcon name="phone" alt="Admin Phone" className="w-6 h-6 shrink-0" />
-                <div>
-                  <div className="text-[11px] text-slate-500 font-semibold">Admin Contact Number</div>
-                  <div className="font-mono font-extrabold text-blue-950 text-sm">
-                    {pricing.adminMomoNumber || ADMIN_CONTACT_PHONE}
+              <div className="border border-blue-200 bg-white rounded-xl px-4 py-3.5 flex items-center justify-between text-xs">
+                <div className="flex items-center gap-2.5">
+                  <RealIcon name="phone" alt="Admin Phone" className="w-6 h-6 shrink-0" />
+                  <div>
+                    <div className="text-[11px] text-slate-500 font-semibold">Admin Contact Number</div>
+                    <div className="font-mono font-extrabold text-blue-950 text-sm">
+                      {pricing.adminMomoNumber || ADMIN_CONTACT_PHONE}
+                    </div>
                   </div>
                 </div>
+                <a
+                  href={`tel:${(pricing.adminMomoNumber || ADMIN_CONTACT_PHONE).replace(/\s+/g, '')}`}
+                  className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white rounded-lg text-[11px] font-bold"
+                >
+                  Call
+                </a>
               </div>
-              <a
-                href={`tel:${(pricing.adminMomoNumber || ADMIN_CONTACT_PHONE).replace(/\s+/g, '')}`}
-                className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white rounded-lg text-[11px] font-bold"
+            </div>
+
+            {/* Sub-Admins Section (Subscriptions Approval Only) */}
+            <div className="bg-white border border-amber-200 rounded-2xl p-5 sm:p-6 space-y-5">
+              <div>
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="w-5 h-5 text-amber-700 shrink-0" />
+                  <h3 className="text-base font-extrabold text-blue-950">
+                    Sub-Admins — Subscription Approvals Only ({subAdmins.length})
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-600 mt-1">
+                  Add trusted helpers who can sign in to approve or reject driver subscriptions only. Sub-Admins cannot view revenue, edit pricing, manage promo codes, delete rides, or add other admins.
+                </p>
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleAddSubAdmin(newSubAdminEmail, newSubAdminName);
+                }}
+                className="bg-amber-50/50 border border-amber-200 rounded-xl p-4 space-y-3"
               >
-                Call
-              </a>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Helper Google Email *
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={newSubAdminEmail}
+                      onChange={(e) => setNewSubAdminEmail(e.target.value)}
+                      placeholder="helper@gmail.com"
+                      className="w-full min-h-[40px] px-3 bg-white border border-amber-300 rounded-xl text-xs font-mono outline-none focus:border-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Helper Name (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={100}
+                      value={newSubAdminName}
+                      onChange={(e) => setNewSubAdminName(e.target.value)}
+                      placeholder="e.g. Nakonde Office Helper"
+                      className="w-full min-h-[40px] px-3 bg-white border border-amber-300 rounded-xl text-xs outline-none focus:border-blue-600"
+                    />
+                  </div>
+                </div>
+                <button
+                  type="submit"
+                  disabled={savingSubAdmin}
+                  className="min-h-[40px] px-4 bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5"
+                >
+                  <UserPlus className="w-4 h-4" />
+                  {savingSubAdmin ? 'Adding Sub-Admin...' : 'Add Sub-Admin (Subscriptions Only)'}
+                </button>
+              </form>
+
+              {subAdmins.length === 0 ? (
+                <div className="text-xs text-slate-500 text-center py-4 border border-dashed border-blue-200 rounded-xl">
+                  No Sub-Admins added yet. You can add one above or approve a request from Security Alerts.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {subAdmins.map((sa) => (
+                    <div
+                      key={sa.email}
+                      className="border border-blue-100 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-mono font-extrabold text-blue-950">
+                            {sa.email}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-extrabold uppercase">
+                            Sub-Admin · Subscriptions Only
+                          </span>
+                        </div>
+                        {sa.name && (
+                          <div className="text-[11px] text-slate-600 mt-0.5">{sa.name}</div>
+                        )}
+                      </div>
+
+                      {confirmRemoveSubAdminEmail === sa.email ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleRemoveSubAdmin(sa.email)}
+                            className="px-2.5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-[11px] font-extrabold"
+                          >
+                            Confirm Delete
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRemoveSubAdminEmail(null)}
+                            className="px-2 py-1.5 border border-slate-200 text-slate-600 rounded-lg text-[11px] font-bold"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRemoveSubAdminEmail(sa.email)}
+                          className="px-2.5 py-1.5 border border-red-200 text-red-700 hover:bg-red-50 rounded-lg text-[11px] font-bold inline-flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Delete Sub-Admin
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
+        )}
+
+        {/* HOMEPAGE ADVERTS & PROMOTIONS MANAGER (TOP ADMIN ONLY) */}
+        {activeSection === 'adverts' && isTopAdmin && (
+          <AdminAdvertsPanel
+            adverts={homepageAdverts}
+            adminEmail={user.email || MAIN_ADMIN_EMAIL}
+            nowMs={nowMs}
+            onStatusMessage={setAdminActionMsg}
+          />
         )}
       </main>
     </div>

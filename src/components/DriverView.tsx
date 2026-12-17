@@ -33,6 +33,7 @@ import {
   formatVehicleTypeLabel,
   getSubscriptionAmountZmw,
   haversineKm,
+  isInsideNakondeBounds,
   isSubscriptionCurrentlyActive,
   sanitizePromoCode,
   searchNakondePlaces,
@@ -948,10 +949,49 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
   const handleAdvanceTrip = async (nextStatus: 'arriving' | 'in_progress' | 'completed') => {
     if (!activeTrip) return;
     unlockVoiceNavigationAudio();
+
+    let completionEndPayload: {
+      completedAt: number;
+      endedLat: number;
+      endedLng: number;
+      endedLocationName: string;
+    } | null = null;
+
+    if (nextStatus === 'completed') {
+      const driverPos =
+        driver && Number.isFinite(driver.lat) && Number.isFinite(driver.lng)
+          ? { lat: driver.lat, lng: driver.lng }
+          : null;
+      const endCoords =
+        driverPos && isInsideNakondeBounds(driverPos.lat, driverPos.lng)
+          ? { lat: Number(driverPos.lat.toFixed(6)), lng: Number(driverPos.lng.toFixed(6)) }
+          : { lat: activeTrip.dropoffLat, lng: activeTrip.dropoffLng };
+      const distFromPlannedDropoffKm = haversineKm(endCoords, {
+        lat: activeTrip.dropoffLat,
+        lng: activeTrip.dropoffLng,
+      });
+      const nearestEnd = findNearestNakondePlace(endCoords);
+      const endedLocationName = (
+        distFromPlannedDropoffKm <= 0.35
+          ? activeTrip.dropoffName
+          : nearestEnd.distanceKm <= 0.35
+            ? nearestEnd.place.name
+            : `Near ${nearestEnd.place.name}`
+      ).slice(0, 160);
+
+      completionEndPayload = {
+        completedAt: Date.now(),
+        endedLat: endCoords.lat,
+        endedLng: endCoords.lng,
+        endedLocationName,
+      };
+    }
+
     try {
       await updateDoc(doc(db, 'rides', activeTrip.id), {
         status: nextStatus,
         ...(nextStatus === 'in_progress' ? { pickedUpAt: Date.now() } : {}),
+        ...(completionEndPayload ? completionEndPayload : {}),
         paymentMethod: activeTrip.paymentMethod,
         paidMarkedByDriver: activeTrip.paidMarkedByDriver,
         updatedAt: serverTimestamp(),
@@ -961,7 +1001,11 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
       } else if (nextStatus === 'completed') {
         setVoiceNavActive(false);
         setNavEndSignal((prev) => prev + 1);
-        speakNavigationEnd(activeTrip.dropoffName, true, true);
+        speakNavigationEnd(
+          completionEndPayload?.endedLocationName || activeTrip.dropoffName,
+          true,
+          true
+        );
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `rides/${activeTrip.id}`);

@@ -140,7 +140,8 @@ export interface DriverPublic {
 export interface AdminUser {
   email: string;
   addedBy: string;
-  role: 'super_admin' | 'admin';
+  role: 'super_admin' | 'admin' | 'sub_admin';
+  name?: string;
   createdAt?: unknown;
 }
 
@@ -151,6 +152,7 @@ export interface AdminAlert {
   name: string;
   photoUrl: string;
   reason: string;
+  alertType?: 'unauthorized_attempt' | 'admin_request';
   read: boolean;
   createdAt?: unknown;
 }
@@ -166,6 +168,8 @@ export interface PromoCodeRecord {
   momoNumber: string;
   socialPlatform: string;
   socialHandle: string;
+  socialLink?: string;
+  engagementSummary?: string;
   followersCount: number;
   code: string;
   discountPercent: number;
@@ -231,6 +235,10 @@ export interface RideRecord {
   promoCommissionZmw?: number;
   status: RideStatus;
   pickedUpAt?: number;
+  completedAt?: number;
+  endedLat?: number;
+  endedLng?: number;
+  endedLocationName?: string;
   currentOfferDriverId: string;
   offerExpiresAt: number;
   offeredDriverIds: string[];
@@ -388,3 +396,33 @@ export interface WeeklyDriverRank {
   overallRatingAvg: number;
   priorityScore: number;
 }
+
+export type HomepageAdvertCategory = 'seller_advert' | 'customer_promo' | 'driver_promo';
+export type AdvertSubscriptionPlan = 'weekly' | 'monthly';
+export type AdvertStatus = 'active' | 'paused' | 'expired';
+
+export interface HomepageAdvert {
+  id: string;
+  title: string;
+  category: HomepageAdvertCategory;
+  priceOrOffer: string;
+  formerPriceZmw?: number;
+  newPriceZmw?: number;
+  sellerName: string;
+  contactPhone: string;
+  locationLabel: string;
+  details: string;
+  photoUrl: string;
+  videoUrl: string;
+  ctaLabel: string;
+  ctaUrl: string;
+  subscriptionPlan: AdvertSubscriptionPlan;
+  subscriptionFeeZmw?: number;
+  startDate: number;
+  endDate: number;
+  status: AdvertStatus;
+  createdBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+

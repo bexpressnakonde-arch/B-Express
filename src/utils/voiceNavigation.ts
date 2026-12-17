@@ -371,7 +371,7 @@ export function speakNavigationStart(
 ): void {
   const dest = destinationName.trim() || 'your destination';
   const firstCue = firstStep ? ` ${buildSpokenStepText(firstStep)}` : '';
-  speakNavigationText(`Google Maps navigation started to ${dest}.${firstCue}`, {
+  speakNavigationText(`B-Express navigation started to ${dest}.${firstCue}`, {
     enabled,
     chime: 'start',
     force: true,

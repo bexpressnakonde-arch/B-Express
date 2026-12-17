@@ -694,7 +694,7 @@ export function CustomerView({
             lat: pickedPlace.lat,
             lng: pickedPlace.lng,
             zone: nearest.place.zone,
-            category: pickedPlace.address || pickedPlace.category || 'Google Maps Place',
+            category: pickedPlace.address || pickedPlace.category || 'Nakonde Map Place',
           }
         : {
             name:
@@ -726,7 +726,7 @@ export function CustomerView({
       return;
     }
     if (!pickup || !dropoff || !estimatedMetrics) {
-      setActionError('Please select a pickup location and a destination on Google Maps.');
+      setActionError('Please select a pickup location and a destination on the Nakonde Map.');
       return;
     }
 
@@ -1502,7 +1502,7 @@ export function CustomerView({
 
                 <NakondeSearchBox
                   inputRef={dropoffInputRef}
-                  label="Where I'm Going (Green Pin · Recognizes Katozi, Ntindi, Wulondo Checkpoint & Google Maps)"
+                  label="Where I'm Going (Green Pin · Recognizes Katozi, Ntindi, Wulondo Checkpoint & Local Areas)"
                   placeholder="Type Katozi, Ntindi, Wulondo Checkpoint, small markings, or nearby towns..."
                   value={dropoff}
                   accent="dropoff"
@@ -2300,7 +2300,7 @@ export function CustomerView({
               onBoundaryNotice={setBoundaryNotice}
             />
 
-            {/* Floating Blue -> Green Google Maps Voice Navigation Card on Enlarged Map */}
+            {/* Floating Blue -> Green Classic Map Voice Navigation Card on Enlarged Map */}
             {((pickup && dropoff) ||
               (activeRide && ['accepted', 'arriving', 'in_progress'].includes(activeRide.status))) &&
               routeMetrics && (
@@ -2309,10 +2309,10 @@ export function CustomerView({
                     isTripStarted={Boolean(isTripStarted)}
                     title={
                       isTripStarted
-                        ? 'Ride Started · Google Navigation'
+                        ? 'Ride Started · Classic Navigation'
                         : activeRide
                           ? 'Motorbike / Driver En Route'
-                          : 'Google Maps Voice Directions'
+                          : 'Classic Map Voice Directions'
                     }
                     subtitle={`${routeMetrics.distanceKm} km · ~${routeMetrics.durationMins} mins`}
                     originLabel={

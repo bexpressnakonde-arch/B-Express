@@ -90,19 +90,20 @@
     },
     "AdminUser": {
       "title": "AdminUser",
-      "description": "Authorized admin email record",
+      "description": "Authorized Sub-Admin email record (subscription approvals only) managed by the single Top Admin",
       "type": "object",
       "properties": {
         "email": { "type": "string", "maxLength": 160 },
         "addedBy": { "type": "string", "maxLength": 160 },
-        "role": { "type": "string", "enum": ["super_admin", "admin"] },
+        "role": { "type": "string", "enum": ["super_admin", "admin", "sub_admin"] },
+        "name": { "type": "string", "maxLength": 100 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["email", "addedBy", "role", "createdAt"]
     },
     "AdminAlert": {
       "title": "AdminAlert",
-      "description": "Security notification logged when an unauthorized user attempts to access Admin",
+      "description": "Security notification logged when an unauthorized user attempts to access Admin or submits an Admin access request",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -110,6 +111,7 @@
         "name": { "type": "string", "maxLength": 100 },
         "photoUrl": { "type": "string", "maxLength": 500 },
         "reason": { "type": "string", "maxLength": 160 },
+        "alertType": { "type": "string", "enum": ["unauthorized_attempt", "admin_request"] },
         "read": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -127,6 +129,8 @@
         "momoNumber": { "type": "string", "maxLength": 32 },
         "socialPlatform": { "type": "string", "maxLength": 40 },
         "socialHandle": { "type": "string", "maxLength": 160 },
+        "socialLink": { "type": "string", "maxLength": 300 },
+        "engagementSummary": { "type": "string", "maxLength": 160 },
         "followersCount": { "type": "number" },
         "code": { "type": "string", "maxLength": 24 },
         "discountPercent": { "type": "number" },
@@ -192,6 +196,10 @@
         "firstTimePromoApplied": { "type": "boolean" },
         "status": { "type": "string", "enum": ["searching", "offered", "accepted", "arriving", "in_progress", "completed", "cancelled"] },
         "pickedUpAt": { "type": "number" },
+        "completedAt": { "type": "number" },
+        "endedLat": { "type": "number" },
+        "endedLng": { "type": "number" },
+        "endedLocationName": { "type": "string", "maxLength": 160 },
         "currentOfferDriverId": { "type": "string", "maxLength": 128 },
         "offerExpiresAt": { "type": "number" },
         "offeredDriverIds": { "type": "array" },
@@ -355,6 +363,35 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["showIntroPage", "introTitle", "introSubtitle", "introButtonText", "homeTitle", "homeSubtitle", "promoBannerEnabled", "promoBannerTitle", "promoBannerText", "requestRideButtonText", "carButtonText", "motoButtonText", "driverPortalButtonText", "promoButtonText", "motorcyclesEnabled", "promoCodesEnabled", "allowNewDriverSignups", "defaultPromoDiscountPercent", "defaultPromoCommissionZmw", "updatedAt"]
+    },
+    "HomepageAdvert": {
+      "title": "HomepageAdvert",
+      "description": "Admin-managed homepage seller advert or rider/customer promotion with photo, short video, details, and 7-day or 30-day calendar subscription",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 110 },
+        "category": { "type": "string", "enum": ["seller_advert", "customer_promo", "driver_promo"] },
+        "priceOrOffer": { "type": "string", "maxLength": 40 },
+        "formerPriceZmw": { "type": "number" },
+        "newPriceZmw": { "type": "number" },
+        "sellerName": { "type": "string", "maxLength": 90 },
+        "contactPhone": { "type": "string", "maxLength": 32 },
+        "locationLabel": { "type": "string", "maxLength": 100 },
+        "details": { "type": "string", "maxLength": 400 },
+        "photoUrl": { "type": "string", "maxLength": 210000 },
+        "videoUrl": { "type": "string", "maxLength": 580000 },
+        "ctaLabel": { "type": "string", "maxLength": 40 },
+        "ctaUrl": { "type": "string", "maxLength": 300 },
+        "subscriptionPlan": { "type": "string", "enum": ["weekly", "monthly"] },
+        "subscriptionFeeZmw": { "type": "number" },
+        "startDate": { "type": "number" },
+        "endDate": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "paused", "expired"] },
+        "createdBy": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "category", "priceOrOffer", "sellerName", "contactPhone", "locationLabel", "details", "photoUrl", "videoUrl", "ctaLabel", "ctaUrl", "subscriptionPlan", "startDate", "endDate", "status", "createdBy", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -405,6 +442,10 @@
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/PricingSettings" },
       "description": "Nakonde pricing and admin-controlled app configuration"
+    },
+    "/homepage_adverts/{advertId}": {
+      "schema": { "$ref": "#/entities/HomepageAdvert" },
+      "description": "Active homepage promotions and local seller adverts with 7-day or 30-day subscriptions"
     }
   }
 }

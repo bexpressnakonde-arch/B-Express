@@ -265,13 +265,13 @@ export function IntroPage({ config, autoAdvance = true, onEnterApp }: IntroPageP
 
             <div className="border-t border-slate-100 pt-3.5 space-y-3 text-sm">
               <div className="flex items-start gap-3">
-                <RealIcon name="mapPin" alt="Google Maps in Nakonde" className="w-8 h-8 shrink-0" />
+                <RealIcon name="mapPin" alt="Classic Nakonde Street Map" className="w-8 h-8 shrink-0" />
                 <div>
                   <div className="font-bold text-blue-950 text-xs">
-                    Google Maps in Nakonde &amp; Neighboring Towns · Current Location &amp; Voice
+                    Classic Nakonde &amp; Border Street Map · 3D View, Current Location &amp; Voice
                   </div>
                   <p className="text-[11px] text-slate-600">
-                    Navigate freely across Nakonde, small Google Maps markings, and neighboring towns using your Current Location with spoken left/right turns and arrival voice notes.
+                    Navigate freely across Nakonde, Katozi, Ntindi, Wulondo Checkpoint, and Tunduma Border with 3D buildings, optional Current Location, and spoken turn-by-turn directions.
                   </p>
                 </div>
               </div>

@@ -13,11 +13,13 @@ import type {
   AppConfig,
   AppPage,
   DriverPublic,
+  HomepageAdvert,
   LatLngLiteral,
   PricingSettings,
   RideCategory,
   RouteMetrics,
 } from '../types';
+import { HomepageAdvertShowcase } from './HomepageAdvertShowcase';
 import { NakondeMap, type MapPickedPlace } from './NakondeMap';
 import { NakondeSearchBox, type SelectedLocation } from './NakondeSearchBox';
 import { NavigationDirectionsCard } from './NavigationDirectionsCard';
@@ -28,6 +30,7 @@ interface HomeViewProps {
   config: AppConfig;
   pricing: PricingSettings;
   onlineDrivers: DriverPublic[];
+  homepageAdverts: HomepageAdvert[];
   userLocation: LatLngLiteral | null;
   gpsStatus: 'scanning' | 'active' | 'outside_nakonde' | 'off';
   onRequestPhoneGps: () => void;
@@ -38,6 +41,7 @@ export function HomeView({
   config,
   pricing,
   onlineDrivers,
+  homepageAdverts,
   userLocation,
   gpsStatus,
   onRequestPhoneGps,
@@ -110,7 +114,7 @@ export function HomeView({
           lat: pickedPlace.lat,
           lng: pickedPlace.lng,
           zone: nearest.place.zone,
-          category: pickedPlace.address || pickedPlace.category || 'Google Maps Marking',
+          category: pickedPlace.address || pickedPlace.category || 'Nakonde Map Landmark',
         }
       : {
           name:
@@ -148,7 +152,7 @@ export function HomeView({
               />
               <div>
                 <div className="text-xs font-extrabold uppercase tracking-wider text-blue-600">
-                  B-Express Home · Google Maps in Nakonde &amp; Beyond
+                  B-Express Home · Classic Nakonde &amp; Border Map
                 </div>
                 <h1 className="text-2xl sm:text-3xl font-extrabold text-blue-950 tracking-tight font-display mt-0.5">
                   {config.homeTitle}
@@ -230,6 +234,12 @@ export function HomeView({
             </div>
           )}
         </div>
+
+        {/* Automated Homepage Promotion & Local Adverts (Strictly on Home Page Only) */}
+        <HomepageAdvertShowcase
+          adverts={homepageAdverts}
+          adminPhone={pricing.adminMomoNumber || ADMIN_CONTACT_PHONE}
+        />
 
         {/* Three Distinct Ride Segments: Motorbikes, Taxi Cars & Ride Trucks */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
@@ -425,7 +435,7 @@ export function HomeView({
             </div>
             {topDrivers.length === 0 ? (
               <p className="text-xs text-slate-500 pt-1">
-                Sign in and check the live Google Map below for active motorbikes, taxi cars &amp; ride trucks.
+                Sign in and check the live Nakonde Classic Map below for active motorbikes, taxi cars &amp; ride trucks.
               </p>
             ) : (
               <div className="space-y-1.5">
@@ -461,13 +471,13 @@ export function HomeView({
                 </div>
                 <div>
                   <div className="text-[11px] font-extrabold uppercase tracking-wider text-emerald-700">
-                    Google Maps in Nakonde &amp; Neighboring Towns
+                    Classic Street Map · Nakonde &amp; Border Corridor
                   </div>
                   <h2 className="text-base sm:text-lg font-extrabold text-blue-950 leading-tight">
-                    Open Google Maps · Small Markings, Current Location &amp; Voice Directions
+                    Interactive Nakonde Map · Local Areas, Current Location &amp; Voice Directions
                   </h2>
                   <p className="text-xs text-slate-600 mt-0.5">
-                    Navigate freely across Nakonde and neighboring towns. Search focuses on Nakonde keywords and shows even small Google Maps markings — tap any place on the map to get spoken directions.
+                    Pan, zoom, and switch between Default, Terrain, and Night layers. Search local Nakonde areas like Katozi, Ntindi, and Wulondo Checkpoint or tap any pin on the map for spoken directions.
                   </p>
                 </div>
               </div>
@@ -583,8 +593,8 @@ export function HomeView({
 
                 <NakondeSearchBox
                   inputRef={goingInputRef}
-                  label="Where I'm Going (Green Pin · Local Google Maps Keywords)"
-                  placeholder="Type Katozi, Ntindi, Wulondo Checkpoint, or any Google Maps place..."
+                  label="Where I'm Going (Green Pin · Local Nakonde Keywords)"
+                  placeholder="Type Katozi, Ntindi, Wulondo Checkpoint, or any Nakonde landmark..."
                   value={navDestination}
                   accent="dropoff"
                   showLocalKeywordHints={true}
@@ -604,7 +614,7 @@ export function HomeView({
               {/* Tap-Map Mode Switcher (Blue From vs Green Going To) */}
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-blue-100">
                 <span className="text-[11px] font-semibold text-slate-600">
-                  Or tap any small marking directly on Google Maps below:
+                  Or tap any landmark or street directly on the Classic Nakonde Map below:
                 </span>
                 <div className="flex items-center gap-1 bg-blue-50 border border-blue-100 rounded-xl p-1">
                   <button
@@ -665,7 +675,7 @@ export function HomeView({
             <div className="p-3 bg-blue-50/70 border-b border-blue-100 sm:hidden">
               <NavigationDirectionsCard
                 isTripStarted={voiceNavActive}
-                title="Google Maps Voice Directions"
+                title="Classic Map Voice Directions"
                 subtitle={`${homeRouteMetrics.distanceKm} km · ~${homeRouteMetrics.durationMins} mins`}
                 originLabel={fromLabel}
                 destinationName={navDestination.name}
@@ -748,12 +758,12 @@ export function HomeView({
               onRouteComputed={setHomeRouteMetrics}
             />
 
-            {/* Floating Google Maps Voice Navigation HUD on Desktop/Tablet */}
+            {/* Floating Classic Map Voice Navigation HUD on Desktop/Tablet */}
             {navOriginLocation && navDestination && homeRouteMetrics && (
               <div className="hidden sm:block absolute top-3 left-3 z-10 w-[370px] max-w-[calc(100%-250px)]">
                 <NavigationDirectionsCard
                   isTripStarted={voiceNavActive}
-                  title="Google Maps Voice Directions"
+                  title="Classic Map Voice Directions"
                   subtitle={`${homeRouteMetrics.distanceKm} km · ~${homeRouteMetrics.durationMins} mins`}
                   originLabel={fromLabel}
                   destinationName={navDestination.name}

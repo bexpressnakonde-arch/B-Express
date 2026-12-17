@@ -1,21 +1,24 @@
 # B-Express Nakonde
 
-Ride-hailing platform connecting riders, Admin-verified motorbike and car drivers, promo creators, and live dispatch across Nakonde Town, ZRA Border, Tunduma, TAZARA, and neighboring towns — powered by open Google Maps, Current Location directions, and spoken turn-by-turn voice navigation.
+Nakonde-only ride-hailing, goods transport, and local promotion platform connecting passengers, verified motorbike/car/ride-truck drivers, promo creators, and dispatch admins across Nakonde Town and the Zambia–Tanzania border.
 
 ## Key Features
 
-- **Open Google Maps Navigation**: Freely explore Nakonde and neighboring towns with clickable native Google Maps small markings and POIs.
-- **Nakonde-Focused Keyword Search**: Prioritizes Nakonde areas while also finding small Google Maps places and neighboring towns.
-- **Current Location & Live Voice Directions**: Requests location permission, displays the **Current Location** tab (`From → To`), speaks start and left/right turn directions, switches automatically on the customer's screen when a motorbike or car picks them up, and plays a celebratory **"Congratulations! You have reached your destination."** voice note and message on arrival.
+- **Classic Nakonde Street Map (Zero API Keys Required)**: Built-in interactive street map covering Nakonde Town, Katozi, Ntindi, Wulondo Checkpoint, ZRA Border, TAZARA, and surrounding areas with optional Current Location pinning and spoken turn-by-turn voice directions.
+- **Three Vehicle Categories**: Book **Motorbikes**, **Taxi Cars**, or **Ride Trucks** (Pickup, Canter, Heavy Cargo) with live fare calculation and nearest-driver dispatch.
+- **Promotion & Local Adverts**: Automated rotating local adverts on the Home Page with photo/short-video support, **Former Price (Was)**, **New Price (Now)**, and automatic **`% FREE`** calculation.
+- **Unlimited Instant-Approval Promo Codes**: Creators can submit promo codes with instant appearance in the Admin approval queue, plus Admin direct promo code creation, renaming, payout tracking, and deletion.
+- **Top Admin & Sub-Admin Controls**: Full management of driver subscriptions, dual-face completed ride records with end-point inspection, security alerts, and confirmed deletions.
 
-## Deploying to GitHub Pages
+## Zero-Config GitHub Pages Deployment
 
-This repository is pre-configured for **GitHub Pages** with relative asset paths (`base: './'`), pre-built static output in `docs/`, `.nojekyll`, `404.html`, and an automatic GitHub Actions workflow (`.github/workflows/deploy.yml`).
+This repository is 100% static-host compatible and pre-configured for **GitHub Pages** (including custom domain `bexpressnakonde.com` via `CNAME`) with **no repository secrets or backend server required**:
 
-1. Sync or push this repository to GitHub (`main` or `master` branch) so the latest `src/`, `docs/`, and `.github/workflows/deploy.yml` changes are uploaded.
-2. In your GitHub repository, go to **Settings → Secrets and variables → Actions** and add a repository secret named `VITE_GOOGLE_MAPS_API_KEY` (with your restricted Google Maps API key) so live Google Maps tiles, small markings, and routes load on your GitHub Pages site.
-3. Go to **Settings → Pages** and set **Source** to **GitHub Actions** (or **Deploy from a branch → main → /docs**).
-4. In **Firebase Console → Authentication → Settings → Authorized domains**, add `<username>.github.io` so Google Sign-In works on your live GitHub Pages URL.
+- Relative asset paths (`base: './'`)
+- Automatic clean builds mirrored into `docs/` (including `index.html`, `404.html`, `.nojekyll`, `CNAME`, and `assets/`)
+- Automatic GitHub Actions deployment workflow (`.github/workflows/deploy.yml`) on every push to `main` or `master`
+
+Just push to GitHub—GitHub Pages automatically publishes the latest build via **GitHub Actions** or **Branch `/docs`**. Ensure your live domain (`bexpressnakonde.com` or `<username>.github.io`) is listed under **Firebase Console → Authentication → Settings → Authorized domains** for Google Sign-In.
 
 ## Local Development
 

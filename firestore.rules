@@ -48,6 +48,13 @@ service cloud.firestore {
       return isMainAdmin();
     }
 
+    function isSubAdmin() {
+      return isVerifiedUser() &&
+        request.auth.token.email is string &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())) &&
+        get(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())).data.role == 'sub_admin';
+    }
+
     function isNakondeCoord(lat, lng) {
       return lat is number && lng is number &&
         lat >= -9.40 && lat <= -9.30 &&
@@ -156,21 +163,23 @@ service cloud.firestore {
 
     function isValidAdmin(data) {
       return data.keys().hasAll(['email', 'addedBy', 'role', 'createdAt']) &&
-        data.keys().hasOnly(['email', 'addedBy', 'role', 'createdAt']) &&
+        data.keys().hasOnly(['email', 'addedBy', 'role', 'name', 'createdAt']) &&
         isValidEmailId(data.email) &&
         data.addedBy is string && data.addedBy.size() >= 1 && data.addedBy.size() <= 160 &&
-        data.role in ['super_admin', 'admin'] &&
+        data.role in ['super_admin', 'admin', 'sub_admin'] &&
+        (!('name' in data.keys()) || (data.name is string && data.name.size() <= 100)) &&
         data.createdAt is timestamp;
     }
 
     function isValidAdminAlert(data) {
       return data.keys().hasAll(['uid', 'email', 'name', 'photoUrl', 'reason', 'read', 'createdAt']) &&
-        data.keys().hasOnly(['uid', 'email', 'name', 'photoUrl', 'reason', 'read', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'name', 'photoUrl', 'reason', 'alertType', 'read', 'createdAt']) &&
         isValidId(data.uid) &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
         data.photoUrl is string && data.photoUrl.size() <= 500 &&
         data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 160 &&
+        (!('alertType' in data.keys()) || data.alertType in ['unauthorized_attempt', 'admin_request']) &&
         data.read is bool &&
         data.createdAt is timestamp;
     }
@@ -184,7 +193,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'requesterUid', 'requesterName', 'requesterEmail', 'requesterPhone', 'momoNumber',
-          'socialPlatform', 'socialHandle', 'followersCount', 'code',
+          'socialPlatform', 'socialHandle', 'socialLink', 'engagementSummary', 'followersCount', 'code',
           'discountPercent', 'commissionPerRideZmw', 'paidOutZmw', 'lastPayoutMethod', 'lastPayoutAmountZmw',
           'status', 'reviewedByAdmin', 'createdAt', 'updatedAt'
         ]) &&
@@ -195,6 +204,8 @@ service cloud.firestore {
         data.momoNumber is string && data.momoNumber.size() >= 6 && data.momoNumber.size() <= 32 &&
         data.socialPlatform is string && data.socialPlatform.size() >= 2 && data.socialPlatform.size() <= 40 &&
         data.socialHandle is string && data.socialHandle.size() >= 2 && data.socialHandle.size() <= 160 &&
+        (!('socialLink' in data.keys()) || (data.socialLink is string && data.socialLink.size() <= 300 && (data.socialLink == '' || data.socialLink.matches('^https?://[^\\s<>]+$')))) &&
+        (!('engagementSummary' in data.keys()) || (data.engagementSummary is string && data.engagementSummary.size() <= 160)) &&
         data.followersCount is number && data.followersCount >= 0 && data.followersCount <= 100000000 &&
         isValidPromoCodeId(data.code) &&
         data.discountPercent is number && data.discountPercent >= 0 && data.discountPercent <= 90 &&
@@ -239,7 +250,7 @@ service cloud.firestore {
           'distanceKm', 'durationMins', 'priceZmw',
           'peakHourApplied', 'peakSurchargeZmw',
           'promoCode', 'promoOwnerUid', 'promoDiscountZmw', 'promoCommissionZmw', 'firstTimePromoApplied',
-          'status', 'pickedUpAt', 'currentOfferDriverId', 'offerExpiresAt', 'offeredDriverIds',
+          'status', 'pickedUpAt', 'completedAt', 'endedLat', 'endedLng', 'endedLocationName', 'currentOfferDriverId', 'offerExpiresAt', 'offeredDriverIds',
           'paymentMethod', 'paidMarkedByDriver', 'rating', 'ratingComment',
           'createdAt', 'updatedAt'
         ]) &&
@@ -273,6 +284,10 @@ service cloud.firestore {
         (!('firstTimePromoApplied' in data.keys()) || data.firstTimePromoApplied is bool) &&
         data.status in ['searching', 'offered', 'accepted', 'arriving', 'in_progress', 'completed', 'cancelled'] &&
         data.pickedUpAt is number && data.pickedUpAt >= 0 &&
+        (!('completedAt' in data.keys()) || (data.completedAt is number && data.completedAt >= 0)) &&
+        ((!('endedLat' in data.keys()) && !('endedLng' in data.keys())) ||
+          ('endedLat' in data.keys() && 'endedLng' in data.keys() && isNakondeCoord(data.endedLat, data.endedLng))) &&
+        (!('endedLocationName' in data.keys()) || (data.endedLocationName is string && data.endedLocationName.size() <= 160)) &&
         data.currentOfferDriverId is string && data.currentOfferDriverId.size() <= 128 &&
         data.offerExpiresAt is number && data.offerExpiresAt >= 0 &&
         data.offeredDriverIds is list && data.offeredDriverIds.size() <= 20 &&
@@ -486,6 +501,45 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidHomepageAdvert(data) {
+      return data.keys().hasAll([
+          'title', 'category', 'priceOrOffer', 'sellerName', 'contactPhone',
+          'locationLabel', 'details', 'photoUrl', 'videoUrl', 'ctaLabel', 'ctaUrl',
+          'subscriptionPlan', 'startDate', 'endDate', 'status', 'createdBy',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'title', 'category', 'priceOrOffer', 'formerPriceZmw', 'newPriceZmw',
+          'sellerName', 'contactPhone', 'locationLabel', 'details', 'photoUrl', 'videoUrl',
+          'ctaLabel', 'ctaUrl', 'subscriptionPlan', 'subscriptionFeeZmw', 'startDate',
+          'endDate', 'status', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.title is string && data.title.size() >= 3 && data.title.size() <= 110 &&
+        data.category in ['seller_advert', 'customer_promo', 'driver_promo'] &&
+        data.priceOrOffer is string && data.priceOrOffer.size() <= 40 &&
+        (!('formerPriceZmw' in data.keys()) || (data.formerPriceZmw is number && data.formerPriceZmw >= 0 && data.formerPriceZmw <= 10000000)) &&
+        (!('newPriceZmw' in data.keys()) || (data.newPriceZmw is number && data.newPriceZmw >= 0 && data.newPriceZmw <= 10000000)) &&
+        data.sellerName is string && data.sellerName.size() >= 2 && data.sellerName.size() <= 90 &&
+        data.contactPhone is string && data.contactPhone.size() <= 32 &&
+        data.locationLabel is string && data.locationLabel.size() <= 100 &&
+        data.details is string && data.details.size() >= 8 && data.details.size() <= 400 &&
+        data.photoUrl is string && data.photoUrl.size() <= 210000 &&
+        (data.photoUrl == '' || data.photoUrl.matches('^https?://[^\\s<>]+$') || data.photoUrl.matches('^data:image/.*$')) &&
+        data.videoUrl is string && data.videoUrl.size() <= 580000 &&
+        (data.videoUrl == '' || data.videoUrl.matches('^https?://[^\\s<>]+$') || data.videoUrl.matches('^data:video/.*$')) &&
+        data.ctaLabel is string && data.ctaLabel.size() <= 40 &&
+        data.ctaUrl is string && data.ctaUrl.size() <= 300 &&
+        (data.ctaUrl == '' || data.ctaUrl.matches('^https?://[^\\s<>]+$')) &&
+        data.subscriptionPlan in ['weekly', 'monthly'] &&
+        (!('subscriptionFeeZmw' in data.keys()) || (data.subscriptionFeeZmw is number && data.subscriptionFeeZmw >= 0 && data.subscriptionFeeZmw <= 100000)) &&
+        data.startDate is number && data.startDate >= 0 &&
+        data.endDate is number && data.endDate > data.startDate &&
+        data.status in ['active', 'paused', 'expired'] &&
+        data.createdBy is string && data.createdBy.size() >= 3 && data.createdBy.size() <= 160 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     match /test/connection {
@@ -512,8 +566,8 @@ service cloud.firestore {
     }
 
     match /drivers/{driverId} {
-      allow get: if isSignedIn() && (driverId == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow get: if isSignedIn() && (driverId == request.auth.uid || isAdmin() || isSubAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin() || isSubAdmin());
       allow create: if isVerifiedUser() && isValidId(driverId) && driverId == request.auth.uid &&
         isValidDriver(incoming()) &&
         incoming().uid == request.auth.uid &&
@@ -537,6 +591,13 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
+          // Action: Sub-Admin updates ONLY subscription activation / rejection / expiry fields
+          (isSubAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'subscriptionPlan', 'subscriptionStatus',
+              'subscriptionStartDate', 'subscriptionEndDate',
+              'isOnline', 'isBusy', 'isMoving', 'speedKmh', 'updatedAt'
+            ])) ||
           (driverId == request.auth.uid && (
             // Action: Go Online/Offline, Update Nakonde GPS location & Stationary/Moving telemetry
             (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'lat', 'lng', 'heading', 'isMoving', 'speedKmh', 'updatedAt']) &&
@@ -597,35 +658,42 @@ service cloud.firestore {
       allow get: if isSignedIn() && (
         driverId == request.auth.uid ||
         isAdmin() ||
+        isSubAdmin() ||
         resource.data.referralPromoOwnerUid == request.auth.uid ||
         (resource.data.status == 'active' && resource.data.isOnline == true)
       );
       allow list: if isSignedIn() && (
         isAdmin() ||
+        isSubAdmin() ||
         resource.data.referralPromoOwnerUid == request.auth.uid ||
         (resource.data.status == 'active' && resource.data.isOnline == true && resource.data.subscriptionStatus == 'active')
       );
-      allow create: if isVerifiedUser() && isValidId(driverId) && driverId == request.auth.uid &&
+      allow create: if isVerifiedUser() && isValidId(driverId) &&
         isValidDriverPublic(incoming()) &&
-        incoming().uid == request.auth.uid &&
-        incoming().status == 'pending' &&
-        incoming().subscriptionPlan == 'none' &&
-        incoming().subscriptionStatus == 'none' &&
-        incoming().subscriptionStartDate == 0 &&
-        incoming().subscriptionEndDate == 0 &&
-        incoming().isOnline == false &&
-        (!('referralPromoCode' in incoming().keys()) || incoming().referralPromoCode == '' || (
-          isValidPromoCodeId(incoming().referralPromoCode) &&
-          exists(/databases/$(database)/documents/promo_codes_public/$(incoming().referralPromoCode)) &&
-          get(/databases/$(database)/documents/promo_codes_public/$(incoming().referralPromoCode)).data.status == 'active' &&
-          get(/databases/$(database)/documents/promo_codes_public/$(incoming().referralPromoCode)).data.ownerUid == incoming().referralPromoOwnerUid
-        )) &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (isSubAdmin() && incoming().uid == driverId) ||
+          (driverId == request.auth.uid &&
+            incoming().uid == request.auth.uid &&
+            incoming().status == 'pending' &&
+            incoming().subscriptionPlan == 'none' &&
+            incoming().subscriptionStatus == 'none' &&
+            incoming().subscriptionStartDate == 0 &&
+            incoming().subscriptionEndDate == 0 &&
+            incoming().isOnline == false &&
+            (!('referralPromoCode' in incoming().keys()) || incoming().referralPromoCode == '' || (
+              isValidPromoCodeId(incoming().referralPromoCode) &&
+              exists(/databases/$(database)/documents/promo_codes_public/$(incoming().referralPromoCode)) &&
+              get(/databases/$(database)/documents/promo_codes_public/$(incoming().referralPromoCode)).data.status == 'active' &&
+              get(/databases/$(database)/documents/promo_codes_public/$(incoming().referralPromoCode)).data.ownerUid == incoming().referralPromoOwnerUid
+            )))
+        );
       allow update: if isVerifiedUser() && isValidId(driverId) &&
         isValidDriverPublic(incoming()) &&
         incoming().uid == existing().uid &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
+          isSubAdmin() ||
           (driverId == request.auth.uid && (
             // Action: Go Online/Offline, Update GPS & Stationary/Moving telemetry
             (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'lat', 'lng', 'heading', 'isMoving', 'speedKmh', 'updatedAt']) &&
@@ -676,8 +744,23 @@ service cloud.firestore {
     }
 
     match /admins/{adminEmail} {
-      allow get, list: if isMainAdmin();
-      allow create, update, delete: if false;
+      allow get: if isMainAdmin() || (
+        isVerifiedUser() &&
+        isValidEmailId(adminEmail) &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == adminEmail.lower()
+      );
+      allow list: if isMainAdmin();
+      allow create, update: if isMainAdmin() &&
+        isValidEmailId(adminEmail) &&
+        adminEmail != 'bexpressnakonde@gmail.com' &&
+        isValidAdmin(incoming()) &&
+        incoming().email == adminEmail &&
+        incoming().role == 'sub_admin' &&
+        incoming().createdAt == request.time;
+      allow delete: if isMainAdmin() &&
+        isValidEmailId(adminEmail) &&
+        adminEmail != 'bexpressnakonde@gmail.com';
     }
 
     match /admin_alerts/{alertId} {
@@ -700,13 +783,15 @@ service cloud.firestore {
       allow list: if isSignedIn() && (resource.data.requesterUid == request.auth.uid || isAdmin());
       allow create: if isVerifiedUser() && isValidId(promoId) &&
         isValidPromoCode(incoming()) &&
-        incoming().requesterUid == request.auth.uid &&
-        incoming().status == 'pending' &&
         incoming().paidOutZmw == 0 &&
         (!('lastPayoutAmountZmw' in incoming().keys()) || incoming().lastPayoutAmountZmw == 0) &&
-        incoming().reviewedByAdmin == '' &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time && (
+          (incoming().requesterUid == request.auth.uid &&
+            incoming().status == 'pending' &&
+            incoming().reviewedByAdmin == '') ||
+          (isAdmin() && incoming().status in ['pending', 'active'])
+        );
       allow update: if isAdmin() && isValidId(promoId) &&
         isValidPromoCode(incoming()) &&
         incoming().requesterUid == existing().requesterUid &&
@@ -775,9 +860,12 @@ service cloud.firestore {
               existing().currentOfferDriverId == request.auth.uid &&
               incoming().diff(existing()).affectedKeys().hasOnly(['status', 'currentOfferDriverId', 'offeredDriverIds', 'updatedAt']) &&
               incoming().status == 'searching') ||
-            // Action: Assigned Driver advances trip status (can start trip directly or mark arriving/completed)
+            // Action: Assigned Driver advances trip status (can start trip directly or mark arriving/completed with exact end point)
             (existing().driverId == request.auth.uid &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'pickedUpAt', 'paymentMethod', 'paidMarkedByDriver', 'updatedAt']) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'pickedUpAt', 'completedAt', 'endedLat', 'endedLng', 'endedLocationName',
+                'paymentMethod', 'paidMarkedByDriver', 'updatedAt'
+              ]) &&
               incoming().status in ['arriving', 'in_progress', 'completed'])
           )) ||
           // Action: Driver marks direct cash/MoMo payment received after trip completion
@@ -798,8 +886,8 @@ service cloud.firestore {
     }
 
     match /subscriptions/{subscriptionId} {
-      allow get: if isSignedIn() && (resource.data.driverId == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (resource.data.driverId == request.auth.uid || isAdmin());
+      allow get: if isSignedIn() && (resource.data.driverId == request.auth.uid || isAdmin() || isSubAdmin());
+      allow list: if isSignedIn() && (resource.data.driverId == request.auth.uid || isAdmin() || isSubAdmin());
       allow create: if isVerifiedUser() && isValidId(subscriptionId) &&
         isValidSubscription(incoming()) &&
         incoming().createdAt == request.time &&
@@ -825,6 +913,14 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
+          // Action: Sub-Admin approves/activates, rejects, or expires driver subscriptions ONLY
+          (isSubAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'planType', 'amountZmw', 'startDate', 'endDate',
+              'receiptCode', 'approvedByAdmin', 'updatedAt'
+            ]) &&
+            incoming().status in ['active', 'rejected', 'expired'] &&
+            (!('approvedByAdmin' in incoming().diff(existing()).affectedKeys()) || incoming().approvedByAdmin == request.auth.token.email)) ||
           // Action: Redeem receipt code to activate subscription
           (existing().driverId == request.auth.uid &&
             existing().status == 'code_issued' &&
@@ -901,6 +997,20 @@ service cloud.firestore {
         (settingId == 'app_config' && isValidAppConfig(incoming()))
       ) && incoming().updatedAt == request.time;
       allow delete: if false;
+    }
+
+    match /homepage_adverts/{advertId} {
+      allow get: if resource.data.status == 'active' || isAdmin();
+      allow list: if resource.data.status == 'active' || isAdmin();
+      allow create: if isAdmin() && isValidId(advertId) &&
+        isValidHomepageAdvert(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(advertId) &&
+        isValidHomepageAdvert(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin();
     }
   }
 }

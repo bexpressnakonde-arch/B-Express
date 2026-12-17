@@ -359,7 +359,7 @@ export function NavigationDirectionsCard({
                 <span>{title}</span>
                 {routeSource === 'google_routes' && (
                   <span className="px-1.5 py-0.5 rounded bg-white/15 text-white">
-                    Google Maps
+                    Classic Map
                   </span>
                 )}
                 {navActive && (
