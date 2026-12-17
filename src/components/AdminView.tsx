@@ -84,6 +84,9 @@ interface AdminViewProps {
   user: User | null;
   pricing: PricingSettings;
   appConfig: AppConfig;
+  initialPendingPromos?: PromoCodeRecord[];
+  initialSection?: 'overview' | 'promos';
+  onPromoResolved?: (promoId: string) => void;
   onRequireAuth: () => void;
   onSignOut: () => void;
 }
@@ -111,13 +114,33 @@ const getTimestampMs = (ts: unknown, fallback = 0): number => {
   return fallback;
 };
 
-export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }: AdminViewProps) {
-  const [checkingAuth, setCheckingAuth] = useState(true);
-  const [adminRole, setAdminRole] = useState<'none' | 'sub_admin' | 'top_admin'>('none');
+export function AdminView({
+  user,
+  pricing,
+  appConfig,
+  initialPendingPromos = [],
+  initialSection,
+  onPromoResolved,
+  onRequireAuth,
+  onSignOut,
+}: AdminViewProps) {
+  const isMainAdminSync = Boolean(
+    user?.email &&
+      user.emailVerified &&
+      user.email.trim().toLowerCase() === MAIN_ADMIN_EMAIL.toLowerCase()
+  );
+  const [checkingAuth, setCheckingAuth] = useState(!isMainAdminSync && Boolean(user?.email));
+  const [adminRole, setAdminRole] = useState<'none' | 'sub_admin' | 'top_admin'>(
+    isMainAdminSync ? 'top_admin' : 'none'
+  );
   const isTopAdmin = adminRole === 'top_admin';
   const isSubAdmin = adminRole === 'sub_admin';
   const isAuthorized = isTopAdmin || isSubAdmin;
-  const [section, setSection] = useState<AdminSection>('overview');
+  const [section, setSection] = useState<AdminSection>(
+    isMainAdminSync && (initialSection === 'promos' || initialPendingPromos.length > 0)
+      ? 'promos'
+      : 'overview'
+  );
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Collections
@@ -125,7 +148,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
   const [drivers, setDrivers] = useState<DriverProfile[]>([]);
   const [rides, setRides] = useState<RideRecord[]>([]);
   const [subscriptions, setSubscriptions] = useState<SubscriptionRecord[]>([]);
-  const [pendingPromoCodes, setPendingPromoCodes] = useState<PromoCodeRecord[]>([]);
+  const [pendingPromoCodes, setPendingPromoCodes] = useState<PromoCodeRecord[]>(initialPendingPromos);
   const [pendingPromoLimit, setPendingPromoLimit] = useState(500);
   const [recentPromoCodes, setRecentPromoCodes] = useState<PromoCodeRecord[]>([]);
   const [searchedPromoCodes, setSearchedPromoCodes] = useState<PromoCodeRecord[]>([]);
@@ -136,7 +159,9 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
   const [subsLoaded, setSubsLoaded] = useState(false);
   const [recentPromosLoaded, setRecentPromosLoaded] = useState(false);
   const autoDeactivatingPromoIdsRef = useRef<Set<string>>(new Set());
-  const [promoFilter, setPromoFilter] = useState<'all' | 'pending' | 'active' | 'paused' | 'rejected'>('all');
+  const [promoFilter, setPromoFilter] = useState<'all' | 'pending' | 'active' | 'paused' | 'rejected'>(
+    initialSection === 'promos' || initialPendingPromos.length > 0 ? 'pending' : 'all'
+  );
   const [promoSearch, setPromoSearch] = useState('');
   const [searchingPromoDb, setSearchingPromoDb] = useState(false);
   const [showQuickCreatePromo, setShowQuickCreatePromo] = useState(false);
@@ -155,12 +180,33 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
   const [subAdmins, setSubAdmins] = useState<AdminUser[]>([]);
   const [homepageAdverts, setHomepageAdverts] = useState<HomepageAdvert[]>([]);
 
+  // Combine always-on pending promos from App with live AdminView pending listener for 0ms visibility
+  const allPendingPromos = useMemo(() => {
+    const map = new Map<string, PromoCodeRecord>();
+    for (const p of initialPendingPromos) {
+      if (p.status === 'pending') map.set(p.id, p);
+    }
+    for (const p of pendingPromoCodes) {
+      if (p.status === 'pending') map.set(p.id, p);
+    }
+    return Array.from(map.values()).sort(
+      (a, b) =>
+        getTimestampMs(b.createdAt, Number.MAX_SAFE_INTEGER) -
+        getTimestampMs(a.createdAt, Number.MAX_SAFE_INTEGER)
+    );
+  }, [initialPendingPromos, pendingPromoCodes]);
+
   // Merge pending approvals (instant real-time), paginated recent promos, and direct search hits — pending always pinned on top
   const promoCodes = useMemo(() => {
     const map = new Map<string, PromoCodeRecord>();
     for (const p of searchedPromoCodes) map.set(p.id, p);
     for (const p of recentPromoCodes) map.set(p.id, p);
-    for (const p of pendingPromoCodes) map.set(p.id, p);
+    for (const p of allPendingPromos) {
+      const existing = map.get(p.id);
+      if (!existing || existing.status === 'pending') {
+        map.set(p.id, p);
+      }
+    }
     const merged = Array.from(map.values());
     merged.sort((a, b) => {
       const aPending = a.status === 'pending' ? 0 : 1;
@@ -172,7 +218,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
       );
     });
     return merged;
-  }, [pendingPromoCodes, recentPromoCodes, searchedPromoCodes]);
+  }, [allPendingPromos, recentPromoCodes, searchedPromoCodes]);
 
   // Compute 30-day no-income activity window for every promo code
   const promoActivityById = useMemo(() => {
@@ -352,7 +398,6 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
         }
         return;
       }
-      setCheckingAuth(true);
       const emailLower = user.email.trim().toLowerCase();
       if (emailLower === MAIN_ADMIN_EMAIL.toLowerCase() && user.emailVerified) {
         if (!cancelled) {
@@ -361,6 +406,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
         }
         return;
       }
+      setCheckingAuth(true);
 
       if (user.emailVerified) {
         try {
@@ -1148,6 +1194,10 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
       }
 
       await batch.commit();
+      if (nextStatus !== 'pending') {
+        onPromoResolved?.(promo.id);
+        setPendingPromoCodes((prev) => prev.filter((p) => p.id !== promo.id));
+      }
       if (nextStatus === 'active') {
         autoDeactivatingPromoIdsRef.current.delete(promo.id);
       }
@@ -1158,7 +1208,9 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
       });
       const renamedNote = nextCode !== promo.code ? ` (renamed from ${promo.code})` : '';
       setAdminActionMsg(
-        `Saved ${nextCode}${renamedNote} (${discountPercent}% discount · K${commissionPerRideZmw}/ride · status: ${nextStatus.toUpperCase()}).`
+        nextStatus === 'active'
+          ? `Approved & Activated ${nextCode}${renamedNote} — now green and Ready to Be Used!`
+          : `Saved ${nextCode}${renamedNote} (${discountPercent}% discount · K${commissionPerRideZmw}/ride · status: ${nextStatus.toUpperCase()}).`
       );
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `promo_codes/${promo.id}`);
@@ -1276,6 +1328,8 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
       batch.delete(doc(db, 'promo_codes', promo.id));
       batch.delete(doc(db, 'promo_codes_public', promo.code));
       await batch.commit();
+      onPromoResolved?.(promo.id);
+      setPendingPromoCodes((prev) => prev.filter((p) => p.id !== promo.id));
       setSearchedPromoCodes((prev) => prev.filter((p) => p.id !== promo.id));
       setConfirmDeletePromoId(null);
       setAdminActionMsg(`Deleted promo code ${promo.code} (${promo.requesterName}).`);
@@ -1936,34 +1990,47 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
           </div>
         )}
 
-        {/* Direct Pending Promo Code Approval Notification Banner (Top Admin Only) */}
-        {isTopAdmin && pendingPromoCodes.length > 0 && activeSection !== 'promos' && (
-          <div className="bg-amber-50 border-2 border-amber-400 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-xs">
-            <div className="flex items-center gap-2.5 text-amber-950 text-xs font-bold">
-              <RealIcon name="promoGift" alt="Pending Promo" className="w-5 h-5 shrink-0" />
-              <span>
-                {pendingPromoCodes.length} new promo code{pendingPromoCodes.length === 1 ? ' is' : 's are'}{' '}
-                <span className="underline">Pending Approval</span> right now (
-                <span className="font-mono font-extrabold">
-                  {pendingPromoCodes
-                    .slice(0, 4)
-                    .map((p) => p.code)
-                    .join(', ')}
-                  {pendingPromoCodes.length > 4 ? ` +${pendingPromoCodes.length - 4} more` : ''}
+        {/* Direct Pending Promo Code Approval Notification Banner (Top Admin Only — Instant 1-Click Approve) */}
+        {isTopAdmin && allPendingPromos.length > 0 && activeSection !== 'promos' && (
+          <div className="bg-amber-50 border-2 border-amber-400 rounded-2xl px-4 py-3 space-y-2.5 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-amber-950 text-xs font-bold">
+                <RealIcon name="promoGift" alt="Pending Promo" className="w-5 h-5 shrink-0" />
+                <span>
+                  {allPendingPromos.length} new promo code{allPendingPromos.length === 1 ? ' is' : 's are'}{' '}
+                  <span className="underline">Pending Approval</span> right now — approve instantly!
                 </span>
-                ) — approve immediately!
-              </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSection('promos');
+                  setPromoFilter('pending');
+                }}
+                className="px-3.5 py-1.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-extrabold rounded-lg shrink-0"
+              >
+                Open Pending Queue ({allPendingPromos.length})
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setSection('promos');
-                setPromoFilter('pending');
-              }}
-              className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold rounded-lg shrink-0"
-            >
-              Approve Promo Codes Now
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {allPendingPromos.slice(0, 6).map((p) => (
+                <div
+                  key={p.id}
+                  className="inline-flex items-center gap-2 bg-white border border-amber-300 rounded-xl px-2.5 py-1.5 text-xs"
+                >
+                  <span className="font-mono font-extrabold text-blue-950">{p.code}</span>
+                  <span className="text-slate-500 text-[11px]">{p.requesterName}</span>
+                  <button
+                    type="button"
+                    onClick={() => void handlePromoStatus(p, 'active')}
+                    className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-extrabold rounded-lg inline-flex items-center gap-1"
+                  >
+                    <Check className="w-3 h-3" />
+                    Approve Now
+                  </button>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 
@@ -3071,8 +3138,8 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                 {(
                   [
                     { id: 'all', label: `All (${promoCodes.length})` },
-                    { id: 'pending', label: `Pending Approval (${pendingCount})` },
-                    { id: 'active', label: `Active (${activeCount})` },
+                    { id: 'pending', label: `Promo Codes Pending Approval (${pendingCount})` },
+                    { id: 'active', label: `Active Promo Codes — Ready to Be Used (${activeCount})` },
                     { id: 'paused', label: `Deactivated / Paused (${pausedCount})` },
                     { id: 'rejected', label: `Rejected (${rejectedCount})` },
                   ] as const
@@ -3083,9 +3150,11 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                     onClick={() => setPromoFilter(tab.id)}
                     className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
                       promoFilter === tab.id
-                        ? tab.id === 'pending' && pendingCount > 0
+                        ? tab.id === 'active'
                           ? 'bg-emerald-600 text-white'
-                          : 'bg-blue-700 text-white'
+                          : tab.id === 'pending' && pendingCount > 0
+                            ? 'bg-amber-600 text-white'
+                            : 'bg-blue-700 text-white'
                         : 'text-slate-600 hover:text-blue-900'
                     }`}
                   >
@@ -3197,43 +3266,54 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                   return (
                     <div
                       key={promo.id}
-                      className={`bg-white rounded-2xl p-4 space-y-3.5 border ${
-                        promo.status === 'pending'
-                          ? 'border-amber-400 ring-1 ring-amber-200'
-                          : promo.status === 'rejected' || promo.status === 'paused'
-                            ? 'border-red-200 bg-red-50/15'
-                            : 'border-blue-100'
+                      className={`rounded-2xl p-4 space-y-3.5 ${
+                        promo.status === 'active'
+                          ? 'bg-emerald-50/45 border-2 border-emerald-400 ring-1 ring-emerald-200'
+                          : promo.status === 'pending'
+                            ? 'bg-white border-2 border-amber-400 ring-1 ring-amber-200'
+                            : 'bg-red-50/15 border border-red-200'
                       }`}
                     >
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div>
                           <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-lg font-mono font-extrabold text-blue-950">
+                            <span
+                              className={`text-lg font-mono font-extrabold ${
+                                promo.status === 'active' ? 'text-emerald-950' : 'text-blue-950'
+                              }`}
+                            >
                               {promo.code}
                             </span>
                             <span
                               className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded ${
                                 promo.status === 'active'
-                                  ? 'bg-emerald-100 text-emerald-800'
+                                  ? 'bg-emerald-600 text-white'
                                   : promo.status === 'pending'
                                     ? 'bg-amber-100 text-amber-900 border border-amber-300'
                                     : 'bg-red-100 text-red-800'
                               }`}
                             >
-                              {promo.status === 'pending'
-                                ? 'Pending Approval'
-                                : promo.status === 'paused'
-                                  ? promo.deactivationReason
-                                    ? 'Deactivated (30d No Income)'
-                                    : 'Paused'
-                                  : promo.status}
+                              {promo.status === 'active'
+                                ? 'Activated'
+                                : promo.status === 'pending'
+                                  ? 'Pending Approval'
+                                  : promo.status === 'paused'
+                                    ? promo.deactivationReason
+                                      ? 'Deactivated (30d No Income)'
+                                      : 'Paused'
+                                    : promo.status}
                             </span>
+                            {promo.status === 'active' && (
+                              <span className="text-[10px] font-extrabold px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300">
+                                Ready to Be Used
+                              </span>
+                            )}
                             {promo.status === 'active' && activity && (
                               <span
                                 className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
                                   activity.daysRemaining <= 5
                                     ? 'bg-amber-50 border-amber-300 text-amber-900'
-                                    : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                    : 'bg-white border-emerald-200 text-emerald-800'
                                 }`}
                               >
                                 {activity.daysRemaining}d left in 30d income window
@@ -3325,35 +3405,45 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                         )}
                       </div>
 
-                      {/* Usage & Total App Revenue Generated (Riders + Drivers) */}
-                      <div className="grid grid-cols-3 gap-2 text-xs bg-blue-50/60 border border-blue-100 rounded-xl p-3">
-                        <div>
-                          <div className="text-slate-500 text-[11px]">People Used Code</div>
-                          <div className="font-mono font-extrabold text-blue-950 text-base">
-                            {totalPeopleUsed}
-                          </div>
-                          <div className="text-[10px] text-slate-600">
-                            {uniqueCustomerCount} rider{uniqueCustomerCount === 1 ? '' : 's'} ·{' '}
-                            {referredDrivers.length} driver{referredDrivers.length === 1 ? '' : 's'}
-                          </div>
+                      {/* Admin-Only Tracking: Usage, Kilometers & Total App Revenue Generated */}
+                      <div className="bg-blue-50/60 border border-blue-100 rounded-xl p-3 space-y-2 text-xs">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-extrabold uppercase tracking-wider text-blue-900">
+                            Admin-Only Tracking (Kilometers &amp; People Used)
+                          </span>
+                          <span className="text-[10px] font-bold text-slate-500">
+                            Hidden from Creators
+                          </span>
                         </div>
-                        <div>
-                          <div className="text-slate-500 text-[11px]">Rides & Distance</div>
-                          <div className="font-mono font-extrabold text-blue-950 text-base">
-                            {totalDistanceKm} km
+                        <div className="grid grid-cols-3 gap-2">
+                          <div>
+                            <div className="text-slate-500 text-[11px]">People Used Code</div>
+                            <div className="font-mono font-extrabold text-blue-950 text-base">
+                              {totalPeopleUsed}
+                            </div>
+                            <div className="text-[10px] text-slate-600">
+                              {uniqueCustomerCount} rider{uniqueCustomerCount === 1 ? '' : 's'} ·{' '}
+                              {referredDrivers.length} driver{referredDrivers.length === 1 ? '' : 's'}
+                            </div>
                           </div>
-                          <div className="text-[10px] text-slate-600">
-                            {matchedRides.length} ride{matchedRides.length === 1 ? '' : 's'} · -K
-                            {rideDiscountsZmw} off
+                          <div>
+                            <div className="text-slate-500 text-[11px]">Rides &amp; Kilometers</div>
+                            <div className="font-mono font-extrabold text-blue-950 text-base">
+                              {totalDistanceKm} km
+                            </div>
+                            <div className="text-[10px] text-slate-600">
+                              {matchedRides.length} ride{matchedRides.length === 1 ? '' : 's'} · -K
+                              {rideDiscountsZmw} off
+                            </div>
                           </div>
-                        </div>
-                        <div>
-                          <div className="text-slate-500 text-[11px]">Generated for App</div>
-                          <div className="font-mono font-extrabold text-emerald-700 text-base">
-                            K{totalAppRevenueZmw}
-                          </div>
-                          <div className="text-[10px] text-slate-600">
-                            Rides K{rideNetRevenueZmw} + Drv K{driverCashGeneratedZmw}
+                          <div>
+                            <div className="text-slate-500 text-[11px]">Generated for App</div>
+                            <div className="font-mono font-extrabold text-emerald-700 text-base">
+                              K{totalAppRevenueZmw}
+                            </div>
+                            <div className="text-[10px] text-slate-600">
+                              Rides K{rideNetRevenueZmw} + Drv K{driverCashGeneratedZmw}
+                            </div>
                           </div>
                         </div>
                       </div>

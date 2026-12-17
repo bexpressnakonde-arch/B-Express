@@ -662,13 +662,11 @@ service cloud.firestore {
         driverId == request.auth.uid ||
         isAdmin() ||
         isSubAdmin() ||
-        resource.data.referralPromoOwnerUid == request.auth.uid ||
         (resource.data.status == 'active' && resource.data.isOnline == true)
       );
       allow list: if isSignedIn() && (
         isAdmin() ||
         isSubAdmin() ||
-        resource.data.referralPromoOwnerUid == request.auth.uid ||
         (resource.data.status == 'active' && resource.data.isOnline == true && resource.data.subscriptionStatus == 'active')
       );
       allow create: if isVerifiedUser() && isValidId(driverId) &&
@@ -817,7 +815,6 @@ service cloud.firestore {
       allow get: if isSignedIn() && (
         resource.data.customerId == request.auth.uid ||
         resource.data.driverId == request.auth.uid ||
-        resource.data.promoOwnerUid == request.auth.uid ||
         resource.data.currentOfferDriverId == request.auth.uid ||
         isAdmin()
       );
@@ -825,7 +822,6 @@ service cloud.firestore {
         isAdmin() ||
         resource.data.customerId == request.auth.uid ||
         resource.data.driverId == request.auth.uid ||
-        resource.data.promoOwnerUid == request.auth.uid ||
         (resource.data.status == 'offered' && resource.data.currentOfferDriverId == request.auth.uid)
       );
       allow create: if isVerifiedUser() && isValidId(rideId) &&

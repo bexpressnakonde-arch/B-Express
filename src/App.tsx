@@ -20,6 +20,7 @@ import {
   BRAND_MARK_IMAGE,
   DEFAULT_APP_CONFIG,
   DEFAULT_PRICING,
+  MAIN_ADMIN_EMAIL,
   isSubscriptionCurrentlyActive,
 } from './data/nakondePlaces';
 import { auth, db, googleProvider } from './firebase';
@@ -30,6 +31,7 @@ import type {
   HomepageAdvert,
   LatLngLiteral,
   PricingSettings,
+  PromoCodeRecord,
   RideCategory,
 } from './types';
 
@@ -48,6 +50,67 @@ function AppContent() {
   const homeWatchIdRef = useRef<number | null>(null);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [livePendingPromos, setLivePendingPromos] = useState<PromoCodeRecord[]>([]);
+  const [optimisticPendingPromos, setOptimisticPendingPromos] = useState<PromoCodeRecord[]>([]);
+  const [pendingPromoLimit, setPendingPromoLimit] = useState(500);
+  const [adminFocusSection, setAdminFocusSection] = useState<'overview' | 'promos' | undefined>(
+    undefined
+  );
+
+  const isMainAdmin = Boolean(
+    user?.email &&
+      user.emailVerified &&
+      user.email.trim().toLowerCase() === MAIN_ADMIN_EMAIL.toLowerCase()
+  );
+
+  // Always-on real-time listener for pending promo codes while Top Admin is signed in (zero delay across tabs)
+  useEffect(() => {
+    if (!isMainAdmin) {
+      setLivePendingPromos([]);
+      setOptimisticPendingPromos([]);
+      return;
+    }
+    const q = query(
+      collection(db, 'promo_codes'),
+      where('status', '==', 'pending'),
+      limit(pendingPromoLimit)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<PromoCodeRecord, 'id'>),
+        }));
+        setLivePendingPromos(list);
+        const liveIds = new Set(list.map((p) => p.id));
+        setOptimisticPendingPromos((prev) => prev.filter((p) => !liveIds.has(p.id)));
+        if (list.length >= pendingPromoLimit) {
+          setPendingPromoLimit((prev) => prev + 500);
+        }
+      },
+      () => {}
+    );
+    return unsub;
+  }, [isMainAdmin, pendingPromoLimit]);
+
+  const instantPendingPromos = (() => {
+    const map = new Map<string, PromoCodeRecord>();
+    for (const p of livePendingPromos) map.set(p.id, p);
+    for (const p of optimisticPendingPromos) {
+      if (!map.has(p.id)) map.set(p.id, p);
+    }
+    return Array.from(map.values());
+  })();
+
+  const handleOptimisticPromoCreated = useCallback((promo: PromoCodeRecord) => {
+    setOptimisticPendingPromos((prev) => [promo, ...prev.filter((p) => p.id !== promo.id)]);
+  }, []);
+
+  const handlePromoStatusChanged = useCallback((promoId: string) => {
+    setOptimisticPendingPromos((prev) => prev.filter((p) => p.id !== promoId));
+    setLivePendingPromos((prev) => prev.filter((p) => p.id !== promoId));
+  }, []);
 
   // Live active Homepage Adverts & Promotions (publicly readable on Home page only)
   useEffect(() => {
@@ -286,11 +349,20 @@ function AppContent() {
         <nav className="flex items-center gap-1 bg-blue-50 border border-blue-100 p-1 rounded-xl overflow-x-auto">
           {navItems.map((tab) => {
             const active = page === tab.id;
+            const pendingAdminBadge =
+              tab.id === 'admin' && isMainAdmin ? instantPendingPromos.length : 0;
             return (
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setPage(tab.id)}
+                onClick={() => {
+                  if (tab.id === 'admin' && pendingAdminBadge > 0) {
+                    setAdminFocusSection('promos');
+                  } else if (tab.id === 'admin') {
+                    setAdminFocusSection(undefined);
+                  }
+                  setPage(tab.id);
+                }}
                 className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
                   active
                     ? 'bg-blue-700 text-white shadow-sm'
@@ -299,6 +371,11 @@ function AppContent() {
               >
                 <RealIcon name={tab.icon} alt={tab.label} className="w-5 h-5 shrink-0" />
                 <span>{tab.label}</span>
+                {pendingAdminBadge > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-md bg-amber-400 text-amber-950 font-mono text-[10px] font-extrabold leading-none">
+                    {pendingAdminBadge}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -391,12 +468,16 @@ function AppContent() {
             user={user}
             config={appConfig}
             onRequireAuth={() => setShowAuthModal(true)}
+            onPromoCreated={handleOptimisticPromoCreated}
           />
         ) : (
           <AdminView
             user={user}
             pricing={pricing}
             appConfig={appConfig}
+            initialPendingPromos={instantPendingPromos}
+            initialSection={adminFocusSection}
+            onPromoResolved={handlePromoStatusChanged}
             onRequireAuth={() => setShowAuthModal(true)}
             onSignOut={handleSignOut}
           />
