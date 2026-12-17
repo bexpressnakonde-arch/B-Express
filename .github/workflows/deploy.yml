@@ -3,12 +3,10 @@ name: Deploy B-Express Nakonde to GitHub Pages
 on:
   push:
     branches: ['main', 'master']
-    paths-ignore:
-      - 'docs/**'
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
   pages: write
   id-token: write
 
@@ -22,8 +20,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -41,20 +37,6 @@ jobs:
           test -f "./dist/index.html"
           test -f "./dist/404.html"
           test -f "./dist/.nojekyll"
-          test -f "./docs/index.html"
-          test -f "./docs/404.html"
-          test -f "./docs/.nojekyll"
-
-      - name: Sync built docs/ folder for branch-based Pages fallback
-        continue-on-error: true
-        run: |
-          if [ -n "$(git status --porcelain docs/)" ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add docs/
-            git commit -m "chore: update built docs/ for GitHub Pages [skip ci]"
-            git push
-          fi
 
       - name: Setup GitHub Pages
         uses: actions/configure-pages@v5
