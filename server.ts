@@ -79,7 +79,7 @@ interface AdminSubEmailPayload {
   subscriptionId: string;
   driverName: string;
   driverPhone: string;
-  vehicleType: 'car' | 'motorcycle';
+  vehicleType: 'car' | 'motorcycle' | 'truck';
   planType: 'weekly' | 'monthly';
   paymentMode: 'cash' | 'momo' | 'bank';
   amountZmw: number;
@@ -94,7 +94,14 @@ function parseAndValidatePayload(body: unknown): AdminSubEmailPayload | null {
   const subscriptionId = typeof raw.subscriptionId === 'string' ? raw.subscriptionId.trim() : '';
   const driverName = typeof raw.driverName === 'string' ? raw.driverName.trim() : '';
   const driverPhone = typeof raw.driverPhone === 'string' ? raw.driverPhone.trim() : '';
-  const vehicleType = raw.vehicleType === 'motorcycle' ? 'motorcycle' : raw.vehicleType === 'car' ? 'car' : null;
+  const vehicleType =
+    raw.vehicleType === 'truck'
+      ? 'truck'
+      : raw.vehicleType === 'motorcycle'
+        ? 'motorcycle'
+        : raw.vehicleType === 'car'
+          ? 'car'
+          : null;
   const planType = raw.planType === 'monthly' ? 'monthly' : raw.planType === 'weekly' ? 'weekly' : null;
   const paymentMode =
     raw.paymentMode === 'cash' || raw.paymentMode === 'momo' || raw.paymentMode === 'bank'
@@ -136,7 +143,12 @@ async function dispatchAdminEmail(payload: AdminSubEmailPayload): Promise<{
   message: string;
 }> {
   const planLabel = payload.planType === 'monthly' ? 'Monthly (30 Days)' : 'Weekly (7 Days)';
-  const vehLabel = payload.vehicleType === 'motorcycle' ? 'Motorbike' : 'Car';
+  const vehLabel =
+    payload.vehicleType === 'truck'
+      ? 'Ride Truck'
+      : payload.vehicleType === 'motorcycle'
+        ? 'Motorbike'
+        : 'Car';
   const modeLabel = formatPaymentModeLabel(payload.paymentMode);
 
   const subject = `B-Express Admin Subscription Code: ${payload.adminCode} (${payload.driverName})`;

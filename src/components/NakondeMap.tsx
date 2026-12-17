@@ -12,6 +12,7 @@ import {
   NAKONDE_BOUNDS,
   NAKONDE_CENTER,
   NAKONDE_PLACES,
+  formatVehicleTypeLabel,
   haversineKm,
 } from '../data/nakondePlaces';
 import type {
@@ -288,21 +289,23 @@ function NakondeInteractiveFallbackMap({
       {onlineDrivers.map((drv) => {
         const pos = projectToPercent(drv.lat, drv.lng);
         const isMoto = drv.vehicleType === 'motorcycle';
+        const isTruck = drv.vehicleType === 'truck';
+        const label = formatVehicleTypeLabel(drv.vehicleType);
         return (
           <div
             key={drv.uid}
             style={{ left: `${pos.x}%`, top: `${pos.y}%` }}
-            title={`${drv.displayName} · ${isMoto ? 'Motorbike' : 'Car'} (${drv.carPlate})`}
+            title={`${drv.displayName} · ${label} (${drv.carPlate})`}
             className="absolute -translate-x-1/2 -translate-y-1/2 z-20 pointer-events-none"
           >
             <div
               className={`w-9 h-9 rounded-xl bg-white border-2 shadow-md flex items-center justify-center overflow-hidden p-0.5 ${
-                isMoto ? 'border-sky-600' : 'border-blue-800'
+                isTruck ? 'border-amber-600' : isMoto ? 'border-sky-600' : 'border-blue-800'
               }`}
             >
               <RealIcon
-                name={isMoto ? 'moto' : 'car'}
-                alt={isMoto ? 'Motorbike' : 'Car'}
+                name={isTruck ? 'truck' : isMoto ? 'moto' : 'car'}
+                alt={label}
                 tile={false}
                 className="w-full h-full rounded-lg"
               />
@@ -314,6 +317,8 @@ function NakondeInteractiveFallbackMap({
       {/* Assigned Driver */}
       {assignedDriver && (() => {
         const pos = projectToPercent(assignedDriver.lat, assignedDriver.lng);
+        const isMoto = assignedDriver.vehicleType === 'motorcycle';
+        const isTruck = assignedDriver.vehicleType === 'truck';
         return (
           <div
             style={{ left: `${pos.x}%`, top: `${pos.y}%` }}
@@ -324,8 +329,8 @@ function NakondeInteractiveFallbackMap({
             </span>
             <div className="w-10 h-10 rounded-full bg-white border-2 border-emerald-600 shadow-lg p-0.5 overflow-hidden">
               <RealIcon
-                name={assignedDriver.vehicleType === 'motorcycle' ? 'moto' : 'car'}
-                alt="Driver"
+                name={isTruck ? 'truck' : isMoto ? 'moto' : 'car'}
+                alt={formatVehicleTypeLabel(assignedDriver.vehicleType)}
                 tile={false}
                 className="w-full h-full rounded-full"
               />
@@ -958,25 +963,31 @@ export function NakondeMap({
           </AdvancedMarker>
         )}
 
-        {/* Online Subscribed Drivers (Real Car & Motorbike Photos) */}
+        {/* Online Subscribed Drivers (Real Motorbike, Car & Ride Truck Photos) */}
         {onlineDrivers.map((drv) => {
           const isMoto = drv.vehicleType === 'motorcycle';
+          const isTruck = drv.vehicleType === 'truck';
+          const label = formatVehicleTypeLabel(drv.vehicleType);
           return (
             <AdvancedMarker
               key={drv.uid}
               position={{ lat: drv.lat, lng: drv.lng }}
-              title={`${drv.displayName} · ${isMoto ? 'Motorbike' : 'Car'} · ${drv.carModel} (${drv.carPlate})`}
+              title={`${drv.displayName} · ${label} · ${drv.carModel} (${drv.carPlate})`}
               zIndex={250}
             >
               <div className="flex flex-col items-center">
                 <div
                   className={`w-10 h-10 rounded-2xl bg-white border-2 shadow-lg flex items-center justify-center overflow-hidden p-0.5 ${
-                    isMoto ? 'border-sky-600 ring-2 ring-sky-200' : 'border-blue-900 ring-2 ring-blue-200'
+                    isTruck
+                      ? 'border-amber-600 ring-2 ring-amber-200'
+                      : isMoto
+                        ? 'border-sky-600 ring-2 ring-sky-200'
+                        : 'border-blue-900 ring-2 ring-blue-200'
                   }`}
                 >
                   <RealIcon
-                    name={isMoto ? 'moto' : 'car'}
-                    alt={isMoto ? 'Motorbike' : 'Car'}
+                    name={isTruck ? 'truck' : isMoto ? 'moto' : 'car'}
+                    alt={label}
                     tile={false}
                     className="w-full h-full rounded-xl"
                   />
@@ -986,7 +997,7 @@ export function NakondeMap({
           );
         })}
 
-        {/* Assigned Driver / Motorbike Live Marker */}
+        {/* Assigned Driver / Motorbike / Ride Truck Live Marker */}
         {assignedDriver && (
           <AdvancedMarker
             position={{ lat: assignedDriver.lat, lng: assignedDriver.lng }}
@@ -1009,8 +1020,14 @@ export function NakondeMap({
                 }`}
               >
                 <RealIcon
-                  name={assignedDriver.vehicleType === 'motorcycle' ? 'moto' : 'car'}
-                  alt={assignedDriver.vehicleType === 'motorcycle' ? 'Motorbike' : 'Car'}
+                  name={
+                    assignedDriver.vehicleType === 'truck'
+                      ? 'truck'
+                      : assignedDriver.vehicleType === 'motorcycle'
+                        ? 'moto'
+                        : 'car'
+                  }
+                  alt={formatVehicleTypeLabel(assignedDriver.vehicleType)}
                   tile={false}
                   className="w-full h-full rounded-full"
                 />

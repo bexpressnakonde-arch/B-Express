@@ -1,14 +1,17 @@
 export type RoleMode = 'customer' | 'driver' | 'admin';
 export type AppPage = 'intro' | 'home' | 'customer' | 'driver' | 'promos' | 'admin';
 
-export type VehicleType = 'car' | 'motorcycle';
+export type VehicleType = 'car' | 'motorcycle' | 'truck';
 export type RequestedVehicleType = 'any' | VehicleType;
 export type RideCategory =
   | 'car_economy'
   | 'car_comfort'
   | 'car_executive'
   | 'moto_budget'
-  | 'moto_express';
+  | 'moto_express'
+  | 'truck_pickup'
+  | 'truck_canter'
+  | 'truck_heavy';
 export type SubscriptionPlan = 'weekly' | 'monthly';
 export type PaymentMode = 'cash' | 'momo' | 'bank';
 
@@ -317,6 +320,14 @@ export interface PricingSettings {
   motoBudgetMultiplier?: number;
   motoExpressMultiplier?: number;
   motorcycleDiscountRatio?: number;
+  // Ride Trucks Segment (Goods & Cargo)
+  truckBaseFare?: number;
+  truckPerKmRate?: number;
+  truckWithinTownFlat?: number;
+  truckMarketToBorderPrice?: number;
+  truckPickupMultiplier?: number;
+  truckCanterMultiplier?: number;
+  truckHeavyMultiplier?: number;
   // Peak Hours Control
   peakHoursEnabled?: boolean;
   peakHoursForceActive?: boolean;
@@ -330,6 +341,8 @@ export interface PricingSettings {
   monthlySubscriptionZmw?: number;
   motoWeeklySubscriptionZmw?: number;
   motoMonthlySubscriptionZmw?: number;
+  truckWeeklySubscriptionZmw?: number;
+  truckMonthlySubscriptionZmw?: number;
   adminMomoNumber: string;
   adminMomoName: string;
   updatedBy: string;
@@ -349,9 +362,11 @@ export interface AppConfig {
   requestRideButtonText: string;
   carButtonText: string;
   motoButtonText: string;
+  truckButtonText?: string;
   driverPortalButtonText: string;
   promoButtonText: string;
   motorcyclesEnabled: boolean;
+  trucksEnabled?: boolean;
   promoCodesEnabled: boolean;
   allowNewDriverSignups: boolean;
   defaultPromoDiscountPercent: number;

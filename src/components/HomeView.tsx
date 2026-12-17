@@ -15,6 +15,7 @@ import type {
   DriverPublic,
   LatLngLiteral,
   PricingSettings,
+  RideCategory,
   RouteMetrics,
 } from '../types';
 import { NakondeMap, type MapPickedPlace } from './NakondeMap';
@@ -30,7 +31,7 @@ interface HomeViewProps {
   userLocation: LatLngLiteral | null;
   gpsStatus: 'scanning' | 'active' | 'outside_nakonde' | 'off';
   onRequestPhoneGps: () => void;
-  onNavigate: (page: AppPage) => void;
+  onNavigate: (page: AppPage, initialCategory?: RideCategory) => void;
 }
 
 export function HomeView({
@@ -230,10 +231,10 @@ export function HomeView({
           )}
         </div>
 
-        {/* Two Distinct Ride Segments: Motorbikes ON TOP, Vehicles (Cars) DOWN */}
+        {/* Three Distinct Ride Segments: Motorbikes, Taxi Cars & Ride Trucks */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
           <div className="lg:col-span-2 space-y-4">
-            {/* Segment 1 (TOP): Motorbikes */}
+            {/* Segment 1: Motorbikes */}
             {config.motorcyclesEnabled && (
               <div className="bg-white border border-sky-200 rounded-2xl p-4 space-y-3 shadow-xs">
                 <div className="flex items-center justify-between">
@@ -243,7 +244,7 @@ export function HomeView({
                   </h3>
                   <button
                     type="button"
-                    onClick={() => onNavigate('customer')}
+                    onClick={() => onNavigate('customer', 'moto_budget')}
                     className="text-[11px] font-bold text-sky-700 hover:underline"
                   >
                     Book Bike →
@@ -264,7 +265,7 @@ export function HomeView({
                       <button
                         key={cat.id}
                         type="button"
-                        onClick={() => onNavigate('customer')}
+                        onClick={() => onNavigate('customer', cat.id)}
                         className="w-full flex items-center justify-between gap-2.5 p-2.5 rounded-xl border border-sky-100 hover:border-sky-400 hover:bg-sky-50/50 transition-colors text-left"
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
@@ -294,16 +295,16 @@ export function HomeView({
               </div>
             )}
 
-            {/* Segment 2 (DOWN): Vehicles (Cars) */}
+            {/* Segment 2: Taxi Cars */}
             <div className="bg-white border border-blue-200 rounded-2xl p-4 space-y-3 shadow-xs">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-extrabold text-blue-950 flex items-center gap-2">
-                  <RealIcon name="car" alt="Vehicles" className="w-6 h-5" />
-                  Vehicles ({config.carButtonText})
+                  <RealIcon name="car" alt="Taxi Cars" className="w-6 h-5" />
+                  Taxi Cars ({config.carButtonText})
                 </h3>
                 <button
                   type="button"
-                  onClick={() => onNavigate('customer')}
+                  onClick={() => onNavigate('customer', 'car_economy')}
                   className="text-[11px] font-bold text-blue-700 hover:underline"
                 >
                   Book Car →
@@ -324,7 +325,7 @@ export function HomeView({
                     <button
                       key={cat.id}
                       type="button"
-                      onClick={() => onNavigate('customer')}
+                      onClick={() => onNavigate('customer', cat.id)}
                       className="w-full flex items-center justify-between gap-2.5 p-2.5 rounded-xl border border-blue-100 hover:border-blue-400 hover:bg-blue-50/50 transition-colors text-left"
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
@@ -349,6 +350,67 @@ export function HomeView({
                 })}
               </div>
             </div>
+
+            {/* Segment 3: Ride Trucks (Goods & Cargo Hire) */}
+            {(config.trucksEnabled ?? true) && (
+              <div className="bg-white border border-amber-200 rounded-2xl p-4 space-y-3 shadow-xs">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-extrabold text-amber-950 flex items-center gap-2">
+                    <RealIcon name="truck" alt="Ride Trucks" className="w-6 h-5" />
+                    Ride Trucks — Goods &amp; Cargo ({config.truckButtonText || 'Ride Truck'})
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('customer', 'truck_pickup')}
+                    className="text-[11px] font-bold text-amber-700 hover:underline"
+                  >
+                    Hire Nearest Truck →
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  {RIDE_CATEGORIES.filter((c) => c.vehicleType === 'truck').map((cat) => {
+                    const quote = calculateNakondeFare(
+                      'Nakonde Market',
+                      'Nakonde Town Center',
+                      'town',
+                      1.8,
+                      pricing,
+                      'truck',
+                      cat.id
+                    );
+                    return (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => onNavigate('customer', cat.id)}
+                        className="w-full flex items-center justify-between gap-2.5 p-2.5 rounded-xl border border-amber-100 hover:border-amber-400 hover:bg-amber-50/50 transition-colors text-left"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <img
+                            src={cat.image}
+                            alt={cat.name}
+                            referrerPolicy="no-referrer"
+                            className="w-14 h-10 rounded-lg object-contain bg-white p-0.5 border border-amber-100 shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <div className="text-xs font-extrabold text-amber-950 truncate">{cat.name}</div>
+                            <div className="text-[10px] text-slate-500">
+                              {cat.seats}
+                            </div>
+                          </div>
+                        </div>
+                        <span className="font-mono font-extrabold text-xs text-amber-900 shrink-0">
+                          K{quote.priceZmw}+
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Carry goods, furniture, shop stock, or border cargo by booking the nearest online Ride Truck.
+                </p>
+              </div>
+            )}
           </div>
 
           <div className="bg-white border border-blue-200 rounded-2xl p-5 space-y-2.5 shadow-xs">
@@ -363,7 +425,7 @@ export function HomeView({
             </div>
             {topDrivers.length === 0 ? (
               <p className="text-xs text-slate-500 pt-1">
-                Sign in and check the live Google Map below for active cars &amp; motorbikes.
+                Sign in and check the live Google Map below for active motorbikes, taxi cars &amp; ride trucks.
               </p>
             ) : (
               <div className="space-y-1.5">

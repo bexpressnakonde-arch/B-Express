@@ -24,6 +24,9 @@ export type RealIconName =
   | 'carExecutive'
   | 'moto'
   | 'motoExpress'
+  | 'truck'
+  | 'truckPickup'
+  | 'truckHeavy'
   | 'brand';
 
 export const REAL_ICON_SRC: Record<RealIconName, string> = {
@@ -41,6 +44,9 @@ export const REAL_ICON_SRC: Record<RealIconName, string> = {
   carExecutive: VEHICLE_CATEGORY_IMAGES.car_executive,
   moto: VEHICLE_CATEGORY_IMAGES.moto_budget,
   motoExpress: VEHICLE_CATEGORY_IMAGES.moto_express,
+  truck: VEHICLE_CATEGORY_IMAGES.truck_canter,
+  truckPickup: VEHICLE_CATEGORY_IMAGES.truck_pickup,
+  truckHeavy: VEHICLE_CATEGORY_IMAGES.truck_heavy,
   brand: BRAND_MARK_IMAGE,
 };
 
@@ -60,6 +66,9 @@ const REAL_ICON_TILE_STYLE: Record<RealIconName, string> = {
   carExecutive: 'bg-indigo-50 ring-indigo-400/80',
   moto: 'bg-cyan-50 ring-cyan-400/80',
   motoExpress: 'bg-amber-50 ring-orange-500/80',
+  truck: 'bg-amber-50 ring-amber-500/80',
+  truckPickup: 'bg-orange-50 ring-orange-400/80',
+  truckHeavy: 'bg-indigo-50 ring-amber-500/80',
   brand: 'bg-blue-50 ring-blue-500/80',
 };
 
@@ -77,7 +86,10 @@ export function RealIcon({ name, alt = '', className = 'w-5 h-5', tile = true }:
     name === 'carEconomy' ||
     name === 'carExecutive' ||
     name === 'moto' ||
-    name === 'motoExpress';
+    name === 'motoExpress' ||
+    name === 'truck' ||
+    name === 'truckPickup' ||
+    name === 'truckHeavy';
 
   return (
     <img

@@ -2,12 +2,12 @@ import { useCallback, useEffect, useState } from 'react';
 import { ArrowRight } from 'lucide-react';
 import { BRAND_MARK_IMAGE, VEHICLE_CATEGORY_IMAGES } from '../data/nakondePlaces';
 import { RealIcon } from './RealIcon';
-import type { AppConfig, AppPage } from '../types';
+import type { AppConfig, AppPage, RideCategory } from '../types';
 
 interface IntroPageProps {
   config: AppConfig;
   autoAdvance?: boolean;
-  onEnterApp: (targetPage?: AppPage) => void;
+  onEnterApp: (targetPage?: AppPage, category?: RideCategory) => void;
 }
 
 const INTRO_DURATION_MS = 5000;
@@ -18,11 +18,11 @@ export function IntroPage({ config, autoAdvance = true, onEnterApp }: IntroPageP
   const [remainingMs, setRemainingMs] = useState(INTRO_DURATION_MS);
 
   const handleEnter = useCallback(
-    (targetPage: AppPage = 'home') => {
+    (targetPage: AppPage = 'home', category?: RideCategory) => {
       if (exiting) return;
       setExiting(true);
       window.setTimeout(() => {
-        onEnterApp(targetPage);
+        onEnterApp(targetPage, category);
       }, 260);
     },
     [exiting, onEnterApp]
@@ -178,14 +178,14 @@ export function IntroPage({ config, autoAdvance = true, onEnterApp }: IntroPageP
             onClick={() => setPaused(true)}
             className="lg:col-span-5 bg-white text-slate-900 rounded-3xl p-5 sm:p-6 shadow-2xl space-y-4 intro-fade-up intro-delay-3"
           >
-            {/* Motorbikes ON TOP, Cars DOWN */}
+            {/* Three Ride Segments: Motorbikes, Taxi Cars & Ride Trucks */}
             <div className="space-y-2.5">
               {config.motorcyclesEnabled && (
                 <button
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    handleEnter('customer');
+                    handleEnter('customer', 'moto_budget');
                   }}
                   className="w-full rounded-2xl border border-sky-200 bg-sky-50/70 hover:bg-sky-50 p-3 flex items-center gap-3 text-left transition-colors"
                 >
@@ -212,20 +212,20 @@ export function IntroPage({ config, autoAdvance = true, onEnterApp }: IntroPageP
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  handleEnter('customer');
+                  handleEnter('customer', 'car_economy');
                 }}
                 className="w-full rounded-2xl border border-blue-200 bg-blue-50/70 hover:bg-blue-50 p-3 flex items-center gap-3 text-left transition-colors"
               >
                 <img
                   src={VEHICLE_CATEGORY_IMAGES.car_comfort}
-                  alt="Nakonde Vehicles"
+                  alt="Nakonde Taxi Cars"
                   referrerPolicy="no-referrer"
                   className="w-16 h-12 rounded-xl object-contain bg-white border border-blue-100 p-1 shrink-0"
                 />
                 <div className="min-w-0 flex-1">
                   <div className="text-xs font-extrabold text-blue-950 flex items-center gap-1.5">
-                    <RealIcon name="car" alt="Vehicles" className="w-5 h-4" />
-                    <span>Vehicles (Cars) · Economy to Executive</span>
+                    <RealIcon name="car" alt="Taxi Cars" className="w-5 h-4" />
+                    <span>Taxi Cars · Economy to Executive</span>
                   </div>
                   <p className="text-[11px] text-slate-600 mt-0.5 truncate">
                     Licensed comfort sedans &amp; VIP SUVs in Nakonde
@@ -233,6 +233,34 @@ export function IntroPage({ config, autoAdvance = true, onEnterApp }: IntroPageP
                 </div>
                 <ArrowRight className="w-4 h-4 text-blue-700 shrink-0" />
               </button>
+
+              {(config.trucksEnabled ?? true) && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleEnter('customer', 'truck_pickup');
+                  }}
+                  className="w-full rounded-2xl border border-amber-200 bg-amber-50/70 hover:bg-amber-50 p-3 flex items-center gap-3 text-left transition-colors"
+                >
+                  <img
+                    src={VEHICLE_CATEGORY_IMAGES.truck_canter}
+                    alt="Nakonde Ride Trucks"
+                    referrerPolicy="no-referrer"
+                    className="w-16 h-12 rounded-xl object-contain bg-white border border-amber-100 p-1 shrink-0"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-extrabold text-amber-950 flex items-center gap-1.5">
+                      <RealIcon name="truck" alt="Ride Trucks" className="w-5 h-4" />
+                      <span>Ride Trucks · Cargo &amp; Goods Hire</span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 mt-0.5 truncate">
+                      Pickup 1T, Canter 3T &amp; Heavy Box 10T nearest trucks
+                    </p>
+                  </div>
+                  <ArrowRight className="w-4 h-4 text-amber-700 shrink-0" />
+                </button>
+              )}
             </div>
 
             <div className="border-t border-slate-100 pt-3.5 space-y-3 text-sm">

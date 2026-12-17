@@ -37,6 +37,7 @@ import {
   calculateNakondeFare,
   computeWeeklyDriverRankings,
   formatSubscriptionCountdown,
+  formatVehicleTypeLabel,
   getSubscriptionAmountZmw,
   getSubscriptionDurationMs,
   isInsideNakondeBounds,
@@ -440,7 +441,12 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
     const matchedPlan: SubscriptionPlan = planOverride || matchedPlanEdits[sub.id] || requestedPlan;
     const matchingDriver = drivers.find((d) => d.uid === sub.driverId);
     const vehType: VehicleType =
-      sub.vehicleType || (matchingDriver?.vehicleType === 'motorcycle' ? 'motorcycle' : 'car');
+      sub.vehicleType ||
+      (matchingDriver?.vehicleType === 'truck'
+        ? 'truck'
+        : matchingDriver?.vehicleType === 'motorcycle'
+          ? 'motorcycle'
+          : 'car');
 
     const baseAmount = getSubscriptionAmountZmw(matchedPlan, pricing, vehType);
     const promoMatch = sub.promoCode
@@ -581,7 +587,12 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
       return;
     }
 
-    const vehType: VehicleType = drv.vehicleType === 'motorcycle' ? 'motorcycle' : 'car';
+    const vehType: VehicleType =
+      drv.vehicleType === 'truck'
+        ? 'truck'
+        : drv.vehicleType === 'motorcycle'
+          ? 'motorcycle'
+          : 'car';
     const baseAmount = getSubscriptionAmountZmw(plan, pricing, vehType);
     const promoMatch = drv.referralPromoCode
       ? promoCodes.find((p) => p.code === drv.referralPromoCode && p.status === 'active')
@@ -617,7 +628,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
         driverId: drv.uid,
         driverName: drv.name,
         driverPhone: drv.phone,
-        driverCar: `${vehType === 'motorcycle' ? 'Motorbike' : 'Car'}: ${drv.carModel} (${drv.carPlate})`,
+        driverCar: `${formatVehicleTypeLabel(vehType)}: ${drv.carModel} (${drv.carPlate})`,
         vehicleType: vehType,
         planType: plan,
         amountZmw: promoCalc.finalPriceZmw,
@@ -781,9 +792,9 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
   };
 
   const handleSaveRideEdit = async (ride: RideRecord) => {
-    const distanceKm = Math.max(0, Math.min(50, Number(rideEditDraft.distanceKm)));
-    const priceZmw = Math.max(0, Math.min(2000, Math.round(Number(rideEditDraft.priceZmw))));
-    const promoDiscountZmw = Math.max(0, Math.min(500, Math.round(Number(rideEditDraft.promoDiscountZmw))));
+    const distanceKm = Math.max(0, Math.min(500, Number(rideEditDraft.distanceKm)));
+    const priceZmw = Math.max(0, Math.min(10000, Math.round(Number(rideEditDraft.priceZmw))));
+    const promoDiscountZmw = Math.max(0, Math.min(2000, Math.round(Number(rideEditDraft.promoDiscountZmw))));
     const promoCommissionZmw = Math.max(0, Math.min(500, Math.round(Number(rideEditDraft.promoCommissionZmw))));
     try {
       await updateDoc(doc(db, 'rides', ride.id), {
@@ -818,9 +829,11 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
         requestRideButtonText: configDraft.requestRideButtonText.trim() || 'REQUEST RIDE',
         carButtonText: configDraft.carButtonText.trim() || 'Car Taxi',
         motoButtonText: configDraft.motoButtonText.trim() || 'Motorbike',
+        truckButtonText: (configDraft.truckButtonText || '').trim() || 'Ride Truck',
         driverPortalButtonText: configDraft.driverPortalButtonText.trim() || 'Driver Portal',
         promoButtonText: configDraft.promoButtonText.trim() || 'Promo Codes',
         motorcyclesEnabled: Boolean(configDraft.motorcyclesEnabled),
+        trucksEnabled: Boolean(configDraft.trucksEnabled ?? true),
         promoCodesEnabled: Boolean(configDraft.promoCodesEnabled),
         allowNewDriverSignups: Boolean(configDraft.allowNewDriverSignups),
         defaultPromoDiscountPercent: Number(configDraft.defaultPromoDiscountPercent || 10),
@@ -907,6 +920,14 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
         motoMarketToBorderPrice: Number(priceDraft.motoMarketToBorderPrice ?? 25),
         motoBudgetMultiplier: Number(priceDraft.motoBudgetMultiplier ?? 1.0),
         motoExpressMultiplier: Number(priceDraft.motoExpressMultiplier ?? 1.35),
+        // Separate Ride Trucks (Goods & Cargo) rate segment & tier multipliers
+        truckBaseFare: Number(priceDraft.truckBaseFare ?? 80),
+        truckPerKmRate: Number(priceDraft.truckPerKmRate ?? 25),
+        truckWithinTownFlat: Number(priceDraft.truckWithinTownFlat ?? 120),
+        truckMarketToBorderPrice: Number(priceDraft.truckMarketToBorderPrice ?? 180),
+        truckPickupMultiplier: Number(priceDraft.truckPickupMultiplier ?? 1.0),
+        truckCanterMultiplier: Number(priceDraft.truckCanterMultiplier ?? 1.65),
+        truckHeavyMultiplier: Number(priceDraft.truckHeavyMultiplier ?? 2.6),
         // Peak Hours segment (+5% default)
         peakHoursEnabled: Boolean(priceDraft.peakHoursEnabled ?? true),
         peakHoursForceActive: Boolean(priceDraft.peakHoursForceActive ?? false),
@@ -920,13 +941,15 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
         monthlySubscriptionZmw: Number(priceDraft.monthlySubscriptionZmw ?? 350),
         motoWeeklySubscriptionZmw: Number(priceDraft.motoWeeklySubscriptionZmw ?? 60),
         motoMonthlySubscriptionZmw: Number(priceDraft.motoMonthlySubscriptionZmw ?? 200),
+        truckWeeklySubscriptionZmw: Number(priceDraft.truckWeeklySubscriptionZmw ?? 150),
+        truckMonthlySubscriptionZmw: Number(priceDraft.truckMonthlySubscriptionZmw ?? 500),
         adminMomoNumber: priceDraft.adminMomoNumber.trim() || ADMIN_CONTACT_PHONE,
         adminMomoName: priceDraft.adminMomoName.trim() || 'B-Express Nakonde Admin',
         updatedBy: user.email,
         updatedAt: serverTimestamp(),
       });
       setAdminActionMsg(
-        'Vehicles & Motorbikes ride segments, Peak Hours (+' +
+        'Motorbikes, Taxi Cars, Ride Trucks, Peak Hours (+' +
           Number(priceDraft.peakSurchargePercent ?? 5) +
           '%), and subscription rates updated live.'
       );
@@ -1186,7 +1209,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                   Driver Subscriptions &amp; Instant Activation
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Car: Weekly (7d) K{pricing.weeklySubscriptionZmw} · Monthly (30d) K{pricing.monthlySubscriptionZmw ?? 350} | Motorbike: Weekly (7d) K{pricing.motoWeeklySubscriptionZmw ?? 60} · Monthly (30d) K{pricing.motoMonthlySubscriptionZmw ?? 200}. Clicking Accept &amp; Activate immediately activates the driver on their chosen plan and starts counting days.
+                  Car: K{pricing.weeklySubscriptionZmw}/7d · K{pricing.monthlySubscriptionZmw ?? 350}/30d | Motorbike: K{pricing.motoWeeklySubscriptionZmw ?? 60}/7d · K{pricing.motoMonthlySubscriptionZmw ?? 200}/30d | Ride Truck: K{pricing.truckWeeklySubscriptionZmw ?? 150}/7d · K{pricing.truckMonthlySubscriptionZmw ?? 500}/30d. Clicking Accept &amp; Activate immediately activates the driver on their chosen plan.
                 </p>
               </div>
               <div className="flex items-center gap-1 p-1 bg-blue-100/70 rounded-xl">
@@ -1238,7 +1261,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                             </span>
                             {sub.vehicleType && (
                               <span className="px-2 py-0.5 rounded bg-sky-50 text-sky-800 border border-sky-200 text-[10px] font-extrabold uppercase">
-                                {sub.vehicleType === 'motorcycle' ? 'Motorbike' : 'Car'}
+                                {formatVehicleTypeLabel(sub.vehicleType)}
                               </span>
                             )}
                           </div>
@@ -1384,7 +1407,8 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                 );
                 const isActivatedDriver = drv.status === 'active' && subValid;
                 const isMoto = drv.vehicleType === 'motorcycle';
-                const vehType: VehicleType = isMoto ? 'motorcycle' : 'car';
+                const isTruck = drv.vehicleType === 'truck';
+                const vehType: VehicleType = isTruck ? 'truck' : isMoto ? 'motorcycle' : 'car';
                 const drvWeeklyFee = getSubscriptionAmountZmw('weekly', pricing, vehType);
                 const drvMonthlyFee = getSubscriptionAmountZmw('monthly', pricing, vehType);
                 const pendingSubForDriver = subscriptions.find(
@@ -1495,11 +1519,11 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                           </h3>
                           <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 text-[10px] font-bold shrink-0">
                             <RealIcon
-                              name={isMoto ? 'moto' : 'car'}
-                              alt={isMoto ? 'Motorbike' : 'Car'}
+                              name={isTruck ? 'truck' : isMoto ? 'moto' : 'car'}
+                              alt={formatVehicleTypeLabel(vehType)}
                               className="w-5 h-3.5"
                             />
-                            {isMoto ? 'Motorbike' : 'Car'}
+                            {formatVehicleTypeLabel(vehType)}
                           </span>
                         </div>
                         <p className="text-xs text-slate-600 truncate">
@@ -2099,7 +2123,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                                   <span className="font-bold text-slate-900 truncate">
                                     {rd.name} ·{' '}
                                     <span className="text-slate-500 font-normal">
-                                      {rd.vehicleType === 'motorcycle' ? 'Motorbike' : 'Car'} ({rd.carPlate})
+                                      {formatVehicleTypeLabel(rd.vehicleType)} ({rd.carPlate})
                                     </span>
                                   </span>
                                   <span className="font-mono font-bold text-emerald-700 shrink-0">
@@ -2242,7 +2266,11 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                             <span className="font-semibold">{r.driverName || 'Unassigned'}</span>
                             {r.driverId && (
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 font-bold uppercase">
-                                {r.driverVehicleType === 'motorcycle' ? 'Moto' : 'Car'}
+                                {r.driverVehicleType === 'truck'
+                                  ? 'Truck'
+                                  : r.driverVehicleType === 'motorcycle'
+                                    ? 'Moto'
+                                    : 'Car'}
                               </span>
                             )}
                           </div>
@@ -2434,7 +2462,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                             {rank.name}
                           </h3>
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 font-bold">
-                            {rank.vehicleType === 'motorcycle' ? 'Motorbike' : 'Car'}
+                            {formatVehicleTypeLabel(rank.vehicleType)}
                           </span>
                         </div>
                         <p className="text-xs text-slate-500 truncate">
@@ -2531,6 +2559,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
           const peakPct = priceDraft.peakSurchargePercent ?? 5;
           const carCategories = RIDE_CATEGORIES.filter((c) => c.vehicleType === 'car');
           const motoCategories = RIDE_CATEGORIES.filter((c) => c.vehicleType === 'motorcycle');
+          const truckCategories = RIDE_CATEGORIES.filter((c) => c.vehicleType === 'truck');
 
           return (
             <form
@@ -2540,10 +2569,10 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                 <div>
                   <h2 className="text-lg font-extrabold text-blue-950">
-                    Motorbikes &amp; Vehicles Rates, Peak Hours &amp; Subscription Plans
+                    Motorbikes, Taxi Cars &amp; Ride Trucks Rates, Peak Hours &amp; Subscriptions
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Manage separate Motorbike and Vehicle (Car) fare segments, control Peak Hours (+{peakPct}%), and update Weekly/Monthly driver subscriptions live.
+                    Manage separate Motorbike, Taxi Car, and Ride Truck cargo fare segments, control Peak Hours (+{peakPct}%), and update Weekly/Monthly driver subscriptions live.
                   </p>
                 </div>
                 <span
@@ -2928,18 +2957,131 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                 </div>
               </div>
 
-              {/* SEGMENT D: Driver Subscription Pricing (Motorbikes Top, Cars Below) & Admin Contact */}
+              {/* SEGMENT C2: Ride Trucks (Goods & Cargo) Rate Segment */}
+              <div className="bg-amber-50/50 border border-amber-200 rounded-2xl p-4 sm:p-5 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-extrabold uppercase tracking-wider text-amber-950 flex items-center gap-1.5">
+                    <RealIcon name="truck" alt="Ride Trucks" className="w-7 h-5" />
+                    Segment 3: Ride Trucks (Goods &amp; Cargo) Rates &amp; Categories
+                  </div>
+                  <span className="text-[11px] font-bold text-amber-800">1 Ton → 10 Ton</span>
+                </div>
+
+                {/* 3 Real Ride Truck Categories */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  {truckCategories.map((cat) => {
+                    const fieldKey: keyof PricingSettings =
+                      cat.id === 'truck_heavy'
+                        ? 'truckHeavyMultiplier'
+                        : cat.id === 'truck_canter'
+                          ? 'truckCanterMultiplier'
+                          : 'truckPickupMultiplier';
+                    const fallbackVal =
+                      cat.id === 'truck_heavy' ? 2.6 : cat.id === 'truck_canter' ? 1.65 : 1.0;
+                    const sampleFare = calculateNakondeFare(
+                      'Nakonde Market',
+                      'Nakonde Bus Station',
+                      'town',
+                      2.0,
+                      priceDraft,
+                      'truck',
+                      cat.id,
+                      nowMs
+                    );
+                    return (
+                      <div
+                        key={cat.id}
+                        className="bg-white border border-amber-200 rounded-xl p-3 space-y-2.5"
+                      >
+                        <div className="flex items-center gap-2.5">
+                          <img
+                            src={cat.image}
+                            alt={cat.name}
+                            referrerPolicy="no-referrer"
+                            className="w-16 h-11 rounded-lg object-cover border border-amber-200 bg-white shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <div className="text-xs font-extrabold text-amber-950 truncate">{cat.name}</div>
+                            <div className="text-[10px] font-bold text-amber-800 uppercase tracking-wide">
+                              {cat.seats}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-[11px] font-semibold text-slate-600">
+                            Rate Multiplier
+                          </label>
+                          <input
+                            type="number"
+                            min={0.5}
+                            max={5.0}
+                            step={0.05}
+                            value={(priceDraft[fieldKey] as number) ?? fallbackVal}
+                            onChange={(e) =>
+                              setPriceDraft((prev) => ({
+                                ...prev,
+                                [fieldKey]: Number(e.target.value),
+                              }))
+                            }
+                            className="w-24 min-h-[34px] px-2.5 bg-amber-50/50 border border-amber-200 rounded-lg text-xs font-mono font-extrabold text-right outline-none focus:border-amber-600"
+                          />
+                        </div>
+                        <div className="text-[11px] text-slate-600 flex items-center justify-between border-t border-amber-100 pt-1.5">
+                          <span>Town cargo sample:</span>
+                          <span className="font-mono font-extrabold text-amber-950">
+                            K{sampleFare.priceZmw}
+                            {sampleFare.peakHourApplied ? ` (+${sampleFare.peakPercent}%)` : ''}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Independent Ride Truck Base & Route Rates */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  {[
+                    { key: 'truckWithinTownFlat', label: 'Truck Within Town Flat (K)', fallback: 120 },
+                    { key: 'truckMarketToBorderPrice', label: 'Truck Market → Border (K)', fallback: 180 },
+                    { key: 'truckBaseFare', label: 'Truck Base Fare (K)', fallback: 80 },
+                    { key: 'truckPerKmRate', label: 'Truck Price per KM (K)', fallback: 25 },
+                  ].map((field) => (
+                    <div key={field.key}>
+                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        {field.label}
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        step={5}
+                        value={(priceDraft[field.key as keyof PricingSettings] as number) ?? field.fallback}
+                        onChange={(e) =>
+                          setPriceDraft((prev) => ({
+                            ...prev,
+                            [field.key]: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full min-h-[40px] px-3 bg-white border border-amber-200 rounded-xl text-sm font-mono font-bold outline-none focus:border-amber-600"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* SEGMENT D: Driver Subscription Pricing (Motorbikes, Cars & Ride Trucks) & Admin Contact */}
               <div className="bg-slate-50 border border-blue-100 rounded-2xl p-4 space-y-4">
                 <div className="text-xs font-extrabold uppercase tracking-wider text-blue-950 flex items-center gap-1.5">
                   <RealIcon name="cash" alt="Subscriptions" className="w-5 h-5" />
-                  Driver Subscription Prices (Motorbikes vs Cars) &amp; Admin Contact
+                  Driver Subscription Prices (Motorbikes, Taxi Cars &amp; Ride Trucks) &amp; Admin Contact
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   {[
                     { key: 'motoWeeklySubscriptionZmw', label: 'Motorbike Weekly Plan - 7 Days (K)', step: 1, fallback: 60 },
                     { key: 'motoMonthlySubscriptionZmw', label: 'Motorbike Monthly Plan - 30 Days (K)', step: 1, fallback: 200 },
-                    { key: 'weeklySubscriptionZmw', label: 'Car Weekly Plan - 7 Days (K)', step: 1, fallback: 100 },
-                    { key: 'monthlySubscriptionZmw', label: 'Car Monthly Plan - 30 Days (K)', step: 1, fallback: 350 },
+                    { key: 'weeklySubscriptionZmw', label: 'Taxi Car Weekly Plan - 7 Days (K)', step: 1, fallback: 100 },
+                    { key: 'monthlySubscriptionZmw', label: 'Taxi Car Monthly Plan - 30 Days (K)', step: 1, fallback: 350 },
+                    { key: 'truckWeeklySubscriptionZmw', label: 'Ride Truck Weekly Plan - 7 Days (K)', step: 1, fallback: 150 },
+                    { key: 'truckMonthlySubscriptionZmw', label: 'Ride Truck Monthly Plan - 30 Days (K)', step: 1, fallback: 500 },
                   ].map((field) => (
                     <div key={field.key}>
                       <label className="block text-xs font-bold text-blue-950 mb-1">
@@ -3024,6 +3166,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                 { key: 'showIntroPage', label: 'Show Intro Splash Page on Launch' },
                 { key: 'promoBannerEnabled', label: 'Show Home Promotion Banner' },
                 { key: 'motorcyclesEnabled', label: 'Enable Motorbike Rides' },
+                { key: 'trucksEnabled', label: 'Enable Ride Trucks (Goods & Cargo)' },
                 { key: 'promoCodesEnabled', label: 'Enable Promo Codes Access' },
                 { key: 'allowNewDriverSignups', label: 'Allow New Driver Registrations' },
               ].map((tog) => (
@@ -3034,7 +3177,11 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                   <span>{tog.label}</span>
                   <input
                     type="checkbox"
-                    checked={Boolean(configDraft[tog.key as keyof AppConfig])}
+                    checked={Boolean(
+                      tog.key === 'trucksEnabled'
+                        ? configDraft.trucksEnabled ?? true
+                        : configDraft[tog.key as keyof AppConfig]
+                    )}
                     onChange={(e) =>
                       setConfigDraft((prev) => ({
                         ...prev,
@@ -3057,6 +3204,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                   { key: 'requestRideButtonText', label: 'Primary Request Ride Button' },
                   { key: 'carButtonText', label: 'Car Option Button' },
                   { key: 'motoButtonText', label: 'Motorbike Option Button' },
+                  { key: 'truckButtonText', label: 'Ride Truck Option Button' },
                   { key: 'driverPortalButtonText', label: 'Driver Portal Button' },
                   { key: 'promoButtonText', label: 'Promo Codes Button' },
                   { key: 'introButtonText', label: 'Intro Enter Button' },

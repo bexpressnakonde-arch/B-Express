@@ -89,7 +89,7 @@ service cloud.firestore {
         data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 32 &&
         data.nrc is string && data.nrc.size() >= 4 && data.nrc.size() <= 40 &&
         data.licenseNumber is string && data.licenseNumber.size() >= 3 && data.licenseNumber.size() <= 40 &&
-        data.vehicleType in ['car', 'motorcycle'] &&
+        data.vehicleType in ['car', 'motorcycle', 'truck'] &&
         data.carModel is string && data.carModel.size() >= 2 && data.carModel.size() <= 80 &&
         data.carPlate is string && data.carPlate.size() >= 3 && data.carPlate.size() <= 24 &&
         data.carPhoto is string && data.carPhoto.size() <= 200000 &&
@@ -130,7 +130,7 @@ service cloud.firestore {
         ]) &&
         isValidId(data.uid) &&
         data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 100 &&
-        data.vehicleType in ['car', 'motorcycle'] &&
+        data.vehicleType in ['car', 'motorcycle', 'truck'] &&
         data.carModel is string && data.carModel.size() >= 2 && data.carModel.size() <= 80 &&
         data.carPlate is string && data.carPlate.size() >= 3 && data.carPlate.size() <= 24 &&
         data.carPhoto is string && data.carPhoto.size() <= 200000 &&
@@ -247,13 +247,13 @@ service cloud.firestore {
         data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100 &&
         data.customerPhone is string && data.customerPhone.size() <= 32 &&
         data.customerPhoto is string && data.customerPhoto.size() <= 500 &&
-        data.requestedVehicleType in ['any', 'car', 'motorcycle'] &&
-        (!('rideCategory' in data.keys()) || data.rideCategory in ['car_economy', 'car_comfort', 'car_executive', 'moto_budget', 'moto_express']) &&
+        data.requestedVehicleType in ['any', 'car', 'motorcycle', 'truck'] &&
+        (!('rideCategory' in data.keys()) || data.rideCategory in ['car_economy', 'car_comfort', 'car_executive', 'moto_budget', 'moto_express', 'truck_pickup', 'truck_canter', 'truck_heavy']) &&
         data.driverId is string && data.driverId.size() <= 128 &&
         data.driverName is string && data.driverName.size() <= 100 &&
         data.driverPhone is string && data.driverPhone.size() <= 32 &&
         data.driverMomo is string && data.driverMomo.size() <= 32 &&
-        data.driverVehicleType in ['car', 'motorcycle'] &&
+        data.driverVehicleType in ['car', 'motorcycle', 'truck'] &&
         data.driverCar is string && data.driverCar.size() <= 80 &&
         data.driverPlate is string && data.driverPlate.size() <= 24 &&
         data.driverPhoto is string && data.driverPhoto.size() <= 200000 &&
@@ -261,14 +261,14 @@ service cloud.firestore {
         isNakondeCoord(data.pickupLat, data.pickupLng) &&
         data.dropoffName is string && data.dropoffName.size() >= 1 && data.dropoffName.size() <= 160 &&
         isNakondeCoord(data.dropoffLat, data.dropoffLng) &&
-        data.distanceKm is number && data.distanceKm >= 0 && data.distanceKm <= 50 &&
-        data.durationMins is number && data.durationMins >= 0 && data.durationMins <= 240 &&
-        data.priceZmw is number && data.priceZmw >= 0 && data.priceZmw <= 2000 &&
+        data.distanceKm is number && data.distanceKm >= 0 && data.distanceKm <= 500 &&
+        data.durationMins is number && data.durationMins >= 0 && data.durationMins <= 720 &&
+        data.priceZmw is number && data.priceZmw >= 0 && data.priceZmw <= 10000 &&
         (!('peakHourApplied' in data.keys()) || data.peakHourApplied is bool) &&
-        (!('peakSurchargeZmw' in data.keys()) || (data.peakSurchargeZmw is number && data.peakSurchargeZmw >= 0 && data.peakSurchargeZmw <= 500)) &&
+        (!('peakSurchargeZmw' in data.keys()) || (data.peakSurchargeZmw is number && data.peakSurchargeZmw >= 0 && data.peakSurchargeZmw <= 2000)) &&
         data.promoCode is string && data.promoCode.size() <= 24 &&
         data.promoOwnerUid is string && data.promoOwnerUid.size() <= 128 &&
-        data.promoDiscountZmw is number && data.promoDiscountZmw >= 0 && data.promoDiscountZmw <= 500 &&
+        data.promoDiscountZmw is number && data.promoDiscountZmw >= 0 && data.promoDiscountZmw <= 2000 &&
         data.promoCommissionZmw is number && data.promoCommissionZmw >= 0 && data.promoCommissionZmw <= 500 &&
         (!('firstTimePromoApplied' in data.keys()) || data.firstTimePromoApplied is bool) &&
         data.status in ['searching', 'offered', 'accepted', 'arriving', 'in_progress', 'completed', 'cancelled'] &&
@@ -303,7 +303,7 @@ service cloud.firestore {
         data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 100 &&
         data.driverPhone is string && data.driverPhone.size() <= 32 &&
         data.driverCar is string && data.driverCar.size() <= 80 &&
-        (!('vehicleType' in data.keys()) || data.vehicleType in ['car', 'motorcycle']) &&
+        (!('vehicleType' in data.keys()) || data.vehicleType in ['car', 'motorcycle', 'truck']) &&
         data.planType in ['weekly', 'monthly'] &&
         (!('paymentMode' in data.keys()) || data.paymentMode in ['cash', 'momo', 'bank']) &&
         (!('adminVerifiedPaymentMode' in data.keys()) || data.adminVerifiedPaymentMode in ['cash', 'momo', 'bank']) &&
@@ -339,7 +339,7 @@ service cloud.firestore {
         isValidId(data.driverId) &&
         data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 100 &&
         data.driverPhone is string && data.driverPhone.size() <= 32 &&
-        data.vehicleType in ['car', 'motorcycle'] &&
+        data.vehicleType in ['car', 'motorcycle', 'truck'] &&
         data.planType in ['weekly', 'monthly'] &&
         data.paymentMode in ['cash', 'momo', 'bank'] &&
         data.amountZmw is number && data.amountZmw > 0 && data.amountZmw <= 10000 &&
@@ -364,7 +364,7 @@ service cloud.firestore {
         isValidId(data.subscriptionId) &&
         isValidId(data.driverId) &&
         data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 100 &&
-        data.vehicleType in ['car', 'motorcycle'] &&
+        data.vehicleType in ['car', 'motorcycle', 'truck'] &&
         data.planType in ['weekly', 'monthly'] &&
         data.amountZmw is number && data.amountZmw > 0 && data.amountZmw <= 10000 &&
         data.status in ['issued', 'redeemed'] &&
@@ -389,11 +389,14 @@ service cloud.firestore {
           'carEconomyMultiplier', 'carComfortMultiplier', 'carExecutiveMultiplier',
           'motoBaseFare', 'motoPerKmRate', 'motoWithinTownFlat', 'motoMarketToBorderPrice',
           'motoBudgetMultiplier', 'motoExpressMultiplier',
+          'truckBaseFare', 'truckPerKmRate', 'truckWithinTownFlat', 'truckMarketToBorderPrice',
+          'truckPickupMultiplier', 'truckCanterMultiplier', 'truckHeavyMultiplier',
           'peakHoursEnabled', 'peakHoursForceActive',
           'peakMorningStartHour', 'peakMorningEndHour',
           'peakEveningStartHour', 'peakEveningEndHour', 'peakSurchargePercent',
           'weeklySubscriptionZmw', 'monthlySubscriptionZmw',
           'motoWeeklySubscriptionZmw', 'motoMonthlySubscriptionZmw',
+          'truckWeeklySubscriptionZmw', 'truckMonthlySubscriptionZmw',
           'adminMomoNumber', 'adminMomoName', 'updatedBy', 'updatedAt'
         ]) &&
         data.baseFare is number && data.baseFare >= 0 && data.baseFare <= 500 &&
@@ -415,6 +418,13 @@ service cloud.firestore {
         (!('motoMarketToBorderPrice' in data.keys()) || (data.motoMarketToBorderPrice is number && data.motoMarketToBorderPrice >= 0 && data.motoMarketToBorderPrice <= 500)) &&
         (!('motoBudgetMultiplier' in data.keys()) || (data.motoBudgetMultiplier is number && data.motoBudgetMultiplier >= 0.3 && data.motoBudgetMultiplier <= 5)) &&
         (!('motoExpressMultiplier' in data.keys()) || (data.motoExpressMultiplier is number && data.motoExpressMultiplier >= 0.3 && data.motoExpressMultiplier <= 5)) &&
+        (!('truckBaseFare' in data.keys()) || (data.truckBaseFare is number && data.truckBaseFare >= 0 && data.truckBaseFare <= 2000)) &&
+        (!('truckPerKmRate' in data.keys()) || (data.truckPerKmRate is number && data.truckPerKmRate >= 0 && data.truckPerKmRate <= 500)) &&
+        (!('truckWithinTownFlat' in data.keys()) || (data.truckWithinTownFlat is number && data.truckWithinTownFlat >= 0 && data.truckWithinTownFlat <= 2000)) &&
+        (!('truckMarketToBorderPrice' in data.keys()) || (data.truckMarketToBorderPrice is number && data.truckMarketToBorderPrice >= 0 && data.truckMarketToBorderPrice <= 3000)) &&
+        (!('truckPickupMultiplier' in data.keys()) || (data.truckPickupMultiplier is number && data.truckPickupMultiplier >= 0.3 && data.truckPickupMultiplier <= 5)) &&
+        (!('truckCanterMultiplier' in data.keys()) || (data.truckCanterMultiplier is number && data.truckCanterMultiplier >= 0.3 && data.truckCanterMultiplier <= 5)) &&
+        (!('truckHeavyMultiplier' in data.keys()) || (data.truckHeavyMultiplier is number && data.truckHeavyMultiplier >= 0.3 && data.truckHeavyMultiplier <= 10)) &&
         (!('peakHoursEnabled' in data.keys()) || data.peakHoursEnabled is bool) &&
         (!('peakHoursForceActive' in data.keys()) || data.peakHoursForceActive is bool) &&
         (!('peakMorningStartHour' in data.keys()) || (data.peakMorningStartHour is number && data.peakMorningStartHour >= 0 && data.peakMorningStartHour <= 23)) &&
@@ -426,6 +436,8 @@ service cloud.firestore {
         data.monthlySubscriptionZmw is number && data.monthlySubscriptionZmw >= 10 && data.monthlySubscriptionZmw <= 10000 &&
         data.motoWeeklySubscriptionZmw is number && data.motoWeeklySubscriptionZmw >= 10 && data.motoWeeklySubscriptionZmw <= 10000 &&
         data.motoMonthlySubscriptionZmw is number && data.motoMonthlySubscriptionZmw >= 10 && data.motoMonthlySubscriptionZmw <= 10000 &&
+        (!('truckWeeklySubscriptionZmw' in data.keys()) || (data.truckWeeklySubscriptionZmw is number && data.truckWeeklySubscriptionZmw >= 10 && data.truckWeeklySubscriptionZmw <= 10000)) &&
+        (!('truckMonthlySubscriptionZmw' in data.keys()) || (data.truckMonthlySubscriptionZmw is number && data.truckMonthlySubscriptionZmw >= 10 && data.truckMonthlySubscriptionZmw <= 10000)) &&
         data.adminMomoNumber is string && data.adminMomoNumber.size() >= 6 && data.adminMomoNumber.size() <= 32 &&
         data.adminMomoName is string && data.adminMomoName.size() >= 2 && data.adminMomoName.size() <= 100 &&
         data.updatedBy is string && data.updatedBy.size() <= 160 &&
@@ -444,9 +456,9 @@ service cloud.firestore {
         data.keys().hasOnly([
           'showIntroPage', 'introTitle', 'introSubtitle', 'introButtonText',
           'homeTitle', 'homeSubtitle', 'promoBannerEnabled', 'promoBannerTitle', 'promoBannerText',
-          'requestRideButtonText', 'carButtonText', 'motoButtonText',
+          'requestRideButtonText', 'carButtonText', 'motoButtonText', 'truckButtonText',
           'driverPortalButtonText', 'promoButtonText',
-          'motorcyclesEnabled', 'promoCodesEnabled', 'allowNewDriverSignups',
+          'motorcyclesEnabled', 'trucksEnabled', 'promoCodesEnabled', 'allowNewDriverSignups',
           'defaultPromoDiscountPercent', 'defaultPromoCommissionZmw', 'updatedBy', 'updatedAt'
         ]) &&
         data.showIntroPage is bool &&
@@ -461,9 +473,11 @@ service cloud.firestore {
         data.requestRideButtonText is string && data.requestRideButtonText.size() >= 1 && data.requestRideButtonText.size() <= 60 &&
         data.carButtonText is string && data.carButtonText.size() >= 1 && data.carButtonText.size() <= 40 &&
         data.motoButtonText is string && data.motoButtonText.size() >= 1 && data.motoButtonText.size() <= 40 &&
+        (!('truckButtonText' in data.keys()) || (data.truckButtonText is string && data.truckButtonText.size() >= 1 && data.truckButtonText.size() <= 40)) &&
         data.driverPortalButtonText is string && data.driverPortalButtonText.size() >= 1 && data.driverPortalButtonText.size() <= 60 &&
         data.promoButtonText is string && data.promoButtonText.size() >= 1 && data.promoButtonText.size() <= 60 &&
         data.motorcyclesEnabled is bool &&
+        (!('trucksEnabled' in data.keys()) || data.trucksEnabled is bool) &&
         data.promoCodesEnabled is bool &&
         data.allowNewDriverSignups is bool &&
         data.defaultPromoDiscountPercent is number && data.defaultPromoDiscountPercent >= 0 && data.defaultPromoDiscountPercent <= 90 &&

@@ -5,6 +5,9 @@ import driverPortraitImg from '../assets/images/driver_portrait_nakonde_17973372
 import motoBudgetImg from '../assets/images/moto_budget_1797348379353.jpg';
 import motoExpressImg from '../assets/images/moto_express_1797348379072.jpg';
 import nakondeSedanImg from '../assets/images/nakonde_taxi_sedan_1797337232603.jpg';
+import truckCanterImg from '../assets/images/truck_canter_1797531732904.jpg';
+import truckHeavyImg from '../assets/images/truck_heavy_1797531735034.jpg';
+import truckPickupImg from '../assets/images/truck_pickup_1797531735494.jpg';
 import type {
   AppConfig,
   DriverPublic,
@@ -39,7 +42,16 @@ export const VEHICLE_CATEGORY_IMAGES: Record<RideCategory, string> = {
   car_executive: carExecutiveImg,
   moto_budget: motoBudgetImg,
   moto_express: motoExpressImg,
+  truck_pickup: truckPickupImg,
+  truck_canter: truckCanterImg,
+  truck_heavy: truckHeavyImg,
 };
+
+export function formatVehicleTypeLabel(type?: VehicleType): string {
+  if (type === 'truck') return 'Ride Truck';
+  if (type === 'motorcycle') return 'Motorbike';
+  return 'Taxi Car';
+}
 
 export const RIDE_CATEGORIES: RideCategoryMeta[] = [
   {
@@ -90,6 +102,36 @@ export const RIDE_CATEGORIES: RideCategoryMeta[] = [
     description: 'Luxury VIP SUV for maximum comfort & luggage space',
     seats: '5 seats',
     image: VEHICLE_CATEGORY_IMAGES.car_executive,
+    sortOrder: 3,
+  },
+  {
+    id: 'truck_pickup',
+    vehicleType: 'truck',
+    name: 'Pickup Utility Truck',
+    tierLabel: 'Light Cargo · 1 Ton',
+    description: 'Single-cab utility pickup for bags, appliances & town goods delivery',
+    seats: '1 Ton · Cargo',
+    image: VEHICLE_CATEGORY_IMAGES.truck_pickup,
+    sortOrder: 1,
+  },
+  {
+    id: 'truck_canter',
+    vehicleType: 'truck',
+    name: 'Canter Cargo Truck',
+    tierLabel: 'Medium Cargo · 3 Ton',
+    description: 'Dropside Canter cargo truck for furniture, market produce & house moves',
+    seats: '3 Ton · Moving',
+    image: VEHICLE_CATEGORY_IMAGES.truck_canter,
+    sortOrder: 2,
+  },
+  {
+    id: 'truck_heavy',
+    vehicleType: 'truck',
+    name: 'Heavy Box Freight Truck',
+    tierLabel: 'Bulk Freight · 10 Ton',
+    description: 'Closed box freight truck for wholesale stock, bulk goods & border haulage',
+    seats: '10 Ton · Bulk',
+    image: VEHICLE_CATEGORY_IMAGES.truck_heavy,
     sortOrder: 3,
   },
 ];
@@ -167,6 +209,14 @@ export const DEFAULT_PRICING: PricingSettings = {
   motoBudgetMultiplier: 1.0,
   motoExpressMultiplier: 1.35,
   motorcycleDiscountRatio: 0.7,
+  // Ride Trucks Segment (Goods & Cargo)
+  truckBaseFare: 80,
+  truckPerKmRate: 25,
+  truckWithinTownFlat: 120,
+  truckMarketToBorderPrice: 180,
+  truckPickupMultiplier: 1.0,
+  truckCanterMultiplier: 1.65,
+  truckHeavyMultiplier: 2.6,
   // Peak Hours (+5% default)
   peakHoursEnabled: true,
   peakHoursForceActive: false,
@@ -180,6 +230,8 @@ export const DEFAULT_PRICING: PricingSettings = {
   monthlySubscriptionZmw: 350,
   motoWeeklySubscriptionZmw: 60,
   motoMonthlySubscriptionZmw: 200,
+  truckWeeklySubscriptionZmw: 150,
+  truckMonthlySubscriptionZmw: 500,
   adminMomoNumber: ADMIN_CONTACT_PHONE,
   adminMomoName: 'B-Express Nakonde Admin',
   updatedBy: MAIN_ADMIN_EMAIL,
@@ -189,11 +241,11 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   showIntroPage: true,
   introTitle: 'B-Express · Nakonde',
   introSubtitle:
-    'Fast, safe car taxis & motorbikes across Nakonde Town, ZRA Border Post, Tunduma Side & TAZARA Station.',
+    'Fast, safe car taxis, motorbikes & cargo ride trucks across Nakonde Town, ZRA Border Post, Tunduma Side & TAZARA Station.',
   introButtonText: 'Enter B-Express Nakonde',
-  homeTitle: 'Your Nakonde Ride & Border Mobility Hub',
+  homeTitle: 'Your Nakonde Ride & Cargo Mobility Hub',
   homeSubtitle:
-    'Book nearest cars or motorbikes, track live routes on Google Maps, or partner as a driver or social promo creator.',
+    'Book nearest motorbikes, taxi cars, or cargo ride trucks, track live routes on Google Maps, or partner as a driver or promo creator.',
   promoBannerEnabled: true,
   promoBannerTitle: 'Nakonde Launch Promo',
   promoBannerText:
@@ -201,9 +253,11 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   requestRideButtonText: 'REQUEST RIDE',
   carButtonText: 'Car Taxi',
   motoButtonText: 'Motorbike',
+  truckButtonText: 'Ride Truck',
   driverPortalButtonText: 'Driver Portal',
   promoButtonText: 'Promo Codes',
   motorcyclesEnabled: true,
+  trucksEnabled: true,
   promoCodesEnabled: true,
   allowNewDriverSignups: true,
   defaultPromoDiscountPercent: 10,
@@ -255,7 +309,7 @@ export function generateReceiptNoteCode(
   vehicleType: VehicleType = 'car'
 ): string {
   const planChar = plan === 'monthly' ? 'M' : 'W';
-  const vehChar = vehicleType === 'motorcycle' ? 'B' : 'C';
+  const vehChar = vehicleType === 'truck' ? 'T' : vehicleType === 'motorcycle' ? 'B' : 'C';
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const length = 6;
   const randomBytes =
@@ -763,6 +817,11 @@ export function getSubscriptionAmountZmw(
   pricing: PricingSettings,
   vehicleType: VehicleType = 'car'
 ): number {
+  if (vehicleType === 'truck') {
+    return plan === 'monthly'
+      ? pricing.truckMonthlySubscriptionZmw ?? 500
+      : pricing.truckWeeklySubscriptionZmw ?? 150;
+  }
   if (vehicleType === 'motorcycle') {
     return plan === 'monthly'
       ? pricing.motoMonthlySubscriptionZmw ?? 200
@@ -834,18 +893,59 @@ export function calculateNakondeFare(
 
   const peakStatus = isPeakHourActive(pricing, nowMs);
   const resolvedCategory: RideCategory =
-    rideCategory || (vehicleType === 'motorcycle' ? 'moto_budget' : 'car_comfort');
+    rideCategory ||
+    (vehicleType === 'truck'
+      ? 'truck_pickup'
+      : vehicleType === 'motorcycle'
+        ? 'moto_budget'
+        : 'car_comfort');
   const categoryMeta = getRideCategoryMeta(resolvedCategory);
 
   let segmentBase = basePrice;
-  if (categoryMeta.vehicleType === 'motorcycle') {
+  if (categoryMeta.vehicleType === 'truck') {
+    const truckBase = pricing.truckBaseFare ?? 80;
+    const truckPerKm = pricing.truckPerKmRate ?? 25;
+    const truckTown = pricing.truckWithinTownFlat ?? 120;
+    const truckBorder = pricing.truckMarketToBorderPrice ?? 180;
+
+    const involvesTunduma =
+      pLower.includes('tunduma') || dLower.includes('tunduma') || dropoffZone === 'tunduma';
+    const involvesBorder =
+      pLower.includes('border') ||
+      dLower.includes('border') ||
+      pLower.includes('zra') ||
+      dLower.includes('zra') ||
+      pLower.includes('truck park') ||
+      dLower.includes('truck park') ||
+      dropoffZone === 'border';
+
+    if (involvesTunduma) {
+      segmentBase = Math.max(truckBorder + 50, Math.round((truckBase + distanceKm * truckPerKm) / 5) * 5);
+      fareLabel = 'Cargo ↔ Tunduma Border Haul';
+    } else if (involvesBorder) {
+      segmentBase = Math.max(truckBorder, Math.round((truckBase + distanceKm * truckPerKm) / 5) * 5);
+      fareLabel = 'Cargo ↔ Border / Truck Park';
+    } else if (distanceKm <= 2.2) {
+      segmentBase = truckTown;
+      fareLabel = 'Within Town Goods Delivery';
+    } else {
+      segmentBase = Math.max(truckTown, Math.round((truckBase + distanceKm * truckPerKm) / 5) * 5);
+      fareLabel = 'Distance Goods Haulage';
+    }
+
+    const truckMult =
+      resolvedCategory === 'truck_heavy'
+        ? pricing.truckHeavyMultiplier ?? 2.6
+        : resolvedCategory === 'truck_canter'
+          ? pricing.truckCanterMultiplier ?? 1.65
+          : pricing.truckPickupMultiplier ?? 1.0;
+    segmentBase = Math.max(80, Math.round((segmentBase * truckMult) / 5) * 5);
+  } else if (categoryMeta.vehicleType === 'motorcycle') {
     const motoBase = pricing.motoBaseFare ?? 15;
     const motoPerKm = pricing.motoPerKmRate ?? 5;
     const motoTown = pricing.motoWithinTownFlat ?? 20;
     const motoBorder = pricing.motoMarketToBorderPrice ?? 25;
 
-    const pLower = pickupName.toLowerCase();
-    const dLower = dropoffName.toLowerCase();
     const involvesTunduma =
       pLower.includes('tunduma') || dLower.includes('tunduma') || dropoffZone === 'tunduma';
     const involvesBorder =

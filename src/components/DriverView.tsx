@@ -30,6 +30,7 @@ import {
   compressImageToDataUrl,
   findNearestNakondePlace,
   formatSubscriptionCountdown,
+  formatVehicleTypeLabel,
   getSubscriptionAmountZmw,
   haversineKm,
   isSubscriptionCurrentlyActive,
@@ -672,7 +673,13 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
 
     setSavingProfile(true);
     try {
-      const chosenVehicle: VehicleType = appConfig.motorcyclesEnabled ? vehicleType : 'car';
+      const trucksEnabled = appConfig.trucksEnabled ?? true;
+      const chosenVehicle: VehicleType =
+        vehicleType === 'truck' && trucksEnabled
+          ? 'truck'
+          : vehicleType === 'motorcycle' && appConfig.motorcyclesEnabled
+            ? 'motorcycle'
+            : 'car';
       const batch = writeBatch(db);
       const startPos = NAKONDE_CENTER;
       const referralFields = promoMatch
@@ -785,7 +792,12 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
     if (!user || !driver) return;
     setSubError(null);
     setPaymentStatusMsg(null);
-    const driverVehicle: VehicleType = driver.vehicleType === 'motorcycle' ? 'motorcycle' : 'car';
+    const driverVehicle: VehicleType =
+      driver.vehicleType === 'truck'
+        ? 'truck'
+        : driver.vehicleType === 'motorcycle'
+          ? 'motorcycle'
+          : 'car';
 
     const cleanPromoInput = sanitizePromoCode(referralPromoInput);
     let activePromo: PromoCodePublic | null = null;
@@ -838,7 +850,7 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
         driverId: user.uid,
         driverName: driver.name,
         driverPhone: driver.phone,
-        driverCar: `${driverVehicle === 'motorcycle' ? 'Motorbike' : 'Car'}: ${driver.carModel} (${driver.carPlate})`,
+        driverCar: `${formatVehicleTypeLabel(driverVehicle)}: ${driver.carModel} (${driver.carPlate})`,
         vehicleType: driverVehicle,
         planType: selectedPlan,
         amountZmw: promoCalc.finalPriceZmw,
@@ -1001,7 +1013,7 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
           <div>
             <h2 className="text-2xl font-extrabold text-blue-950">B-Express Driver Portal</h2>
             <p className="text-sm text-slate-600 mt-2">
-              Sign in with Google to register your Nakonde car or motorbike, choose Weekly (7 Days) or Monthly (30 Days), and click Subscribe Now for instant Admin activation (Car Weekly K{pricing.weeklySubscriptionZmw} / Monthly K{pricing.monthlySubscriptionZmw ?? 350} · Motorbike Weekly K{pricing.motoWeeklySubscriptionZmw ?? 60} / Monthly K{pricing.motoMonthlySubscriptionZmw ?? 200}).
+              Sign in with Google to register your Nakonde motorbike, taxi car, or ride truck, choose Weekly (7 Days) or Monthly (30 Days), and click Subscribe Now for instant Admin activation (Moto K{pricing.motoWeeklySubscriptionZmw ?? 60}/wk · Car K{pricing.weeklySubscriptionZmw}/wk · Truck K{pricing.truckWeeklySubscriptionZmw ?? 150}/wk).
             </p>
           </div>
           <button
@@ -1053,20 +1065,20 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
               Register as a B-Express Driver
             </h2>
             <p className="text-sm text-slate-600 mt-1">
-              Register your Nakonde Car or Motorbike, choose a 7-Day Weekly or 30-Day Monthly subscription, and click Subscribe Now so Admin can activate your account immediately.
+              Register your Nakonde Motorbike, Taxi Car, or Cargo Ride Truck, choose a 7-Day Weekly or 30-Day Monthly subscription, and click Subscribe Now so Admin can activate your account immediately.
             </p>
           </div>
 
           <form onSubmit={handleRegisterDriver} className="space-y-4">
-            {/* Vehicle Type Selector (Motorbikes Top, Cars Below) */}
+            {/* Vehicle Type Selector (Motorbikes, Taxi Cars & Ride Trucks) */}
             <div>
               <label className="block text-xs font-bold text-blue-950 mb-1.5">Vehicle Type *</label>
-              <div className="grid grid-cols-1 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 {appConfig.motorcyclesEnabled && (
                   <button
                     type="button"
                     onClick={() => setVehicleType('motorcycle')}
-                    className={`min-h-[56px] px-3.5 py-2.5 rounded-xl border-2 flex items-center justify-center gap-2.5 font-bold text-sm transition-colors ${
+                    className={`min-h-[56px] px-3 py-2.5 rounded-xl border-2 flex items-center justify-center gap-2 font-bold text-sm transition-colors ${
                       vehicleType === 'motorcycle'
                         ? 'bg-sky-600 text-white border-sky-600'
                         : 'bg-sky-50/40 text-blue-950 border-sky-200 hover:bg-sky-50'
@@ -1084,20 +1096,39 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
                 <button
                   type="button"
                   onClick={() => setVehicleType('car')}
-                  className={`min-h-[56px] px-3.5 py-2.5 rounded-xl border-2 flex items-center justify-center gap-2.5 font-bold text-sm transition-colors ${
-                    vehicleType === 'car' || !appConfig.motorcyclesEnabled
+                  className={`min-h-[56px] px-3 py-2.5 rounded-xl border-2 flex items-center justify-center gap-2 font-bold text-sm transition-colors ${
+                    vehicleType === 'car'
                       ? 'bg-blue-700 text-white border-blue-700'
                       : 'bg-blue-50/40 text-blue-950 border-blue-200 hover:bg-blue-50'
                   }`}
                 >
                   <img
                     src={VEHICLE_CATEGORY_IMAGES.car_comfort}
-                    alt="Car"
+                    alt="Taxi Car"
                     referrerPolicy="no-referrer"
                     className="w-11 h-8 rounded-lg object-cover bg-white border border-white/40 shrink-0"
                   />
                   {appConfig.carButtonText}
                 </button>
+                {(appConfig.trucksEnabled ?? true) && (
+                  <button
+                    type="button"
+                    onClick={() => setVehicleType('truck')}
+                    className={`min-h-[56px] px-3 py-2.5 rounded-xl border-2 flex items-center justify-center gap-2 font-bold text-sm transition-colors ${
+                      vehicleType === 'truck'
+                        ? 'bg-amber-600 text-white border-amber-600'
+                        : 'bg-amber-50/50 text-amber-950 border-amber-200 hover:bg-amber-50'
+                    }`}
+                  >
+                    <img
+                      src={VEHICLE_CATEGORY_IMAGES.truck_canter}
+                      alt="Ride Truck"
+                      referrerPolicy="no-referrer"
+                      className="w-11 h-8 rounded-lg object-cover bg-white border border-white/40 shrink-0"
+                    />
+                    {appConfig.truckButtonText || 'Ride Truck'}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1148,20 +1179,34 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  {vehicleType === 'motorcycle' ? 'Motorbike Model *' : 'Car Model *'}
+                  {vehicleType === 'truck'
+                    ? 'Truck Model & Capacity *'
+                    : vehicleType === 'motorcycle'
+                      ? 'Motorbike Model *'
+                      : 'Car Model *'}
                 </label>
                 <input
                   type="text"
                   required
                   value={carModel}
                   onChange={(e) => setCarModel(e.target.value)}
-                  placeholder={vehicleType === 'motorcycle' ? 'Honda Ace 125 (Blue)' : 'Toyota Corolla Axio (White)'}
+                  placeholder={
+                    vehicleType === 'truck'
+                      ? 'Mitsubishi Fuso Canter 3T (White)'
+                      : vehicleType === 'motorcycle'
+                        ? 'Honda Ace 125 (Blue)'
+                        : 'Toyota Corolla Axio (White)'
+                  }
                   className="w-full min-h-[44px] px-3.5 bg-blue-50/40 border border-blue-200 rounded-xl text-sm outline-none focus:border-blue-600"
                 />
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  {vehicleType === 'motorcycle' ? 'Bike Plate *' : 'Car Plate *'}
+                  {vehicleType === 'truck'
+                    ? 'Truck Plate *'
+                    : vehicleType === 'motorcycle'
+                      ? 'Bike Plate *'
+                      : 'Car Plate *'}
                 </label>
                 <input
                   type="text"
@@ -1254,7 +1299,11 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
 
               <div className="border border-blue-200 rounded-2xl p-3.5 space-y-2.5">
                 <span className="block text-xs font-semibold text-slate-700">
-                  {vehicleType === 'motorcycle' ? 'Motorbike Photo *' : 'Car Photo *'}
+                  {vehicleType === 'truck'
+                    ? 'Truck Photo *'
+                    : vehicleType === 'motorcycle'
+                      ? 'Motorbike Photo *'
+                      : 'Car Photo *'}
                 </span>
                 <div className="flex items-center gap-3">
                   <img
@@ -1296,7 +1345,12 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
     );
   }
 
-  const driverVehicle: VehicleType = driver.vehicleType === 'motorcycle' ? 'motorcycle' : 'car';
+  const driverVehicle: VehicleType =
+    driver.vehicleType === 'truck'
+      ? 'truck'
+      : driver.vehicleType === 'motorcycle'
+        ? 'motorcycle'
+        : 'car';
   const baseWeeklyFee = getSubscriptionAmountZmw('weekly', pricing, driverVehicle);
   const baseMonthlyFee = getSubscriptionAmountZmw('monthly', pricing, driverVehicle);
   const promoDiscountPct = verifiedReferralPromo?.discountPercent || 0;
@@ -1306,6 +1360,8 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
   const carMonthlyFee = getSubscriptionAmountZmw('monthly', pricing, 'car');
   const motoWeeklyFee = getSubscriptionAmountZmw('weekly', pricing, 'motorcycle');
   const motoMonthlyFee = getSubscriptionAmountZmw('monthly', pricing, 'motorcycle');
+  const truckWeeklyFee = getSubscriptionAmountZmw('weekly', pricing, 'truck');
+  const truckMonthlyFee = getSubscriptionAmountZmw('monthly', pricing, 'truck');
 
   // STRICT ADMIN ACTIVATION & EXPIRY GATE:
   // Prior to Admin accepting/activating the driver's chosen subscription plan,
@@ -1378,11 +1434,17 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
             <div className="min-w-0 flex-1 text-xs space-y-1">
               <div className="text-sm font-extrabold text-blue-950 truncate">{driver.name}</div>
               <div className="text-slate-700 font-semibold flex items-center gap-1.5">
-                {driverVehicle === 'motorcycle' ? (
-                  <RealIcon name="moto" alt="Motorbike" className="w-6 h-4" />
-                ) : (
-                  <RealIcon name="car" alt="Car" className="w-6 h-4" />
-                )}
+                <RealIcon
+                  name={
+                    driverVehicle === 'truck'
+                      ? 'truck'
+                      : driverVehicle === 'motorcycle'
+                        ? 'moto'
+                        : 'car'
+                  }
+                  alt={formatVehicleTypeLabel(driverVehicle)}
+                  className="w-6 h-4"
+                />
                 {driver.carModel} · <span className="font-mono font-bold">{driver.carPlate}</span>
               </div>
               <div className="text-slate-500 font-mono">
@@ -1391,8 +1453,8 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
             </div>
           </div>
 
-          {/* Motorbike (Top) vs Car (Down) Subscription Pricing Summary */}
-          <div className="space-y-2.5 text-xs">
+          {/* Motorbike, Taxi Car & Ride Truck Subscription Pricing Summary */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
             <div
               className={`rounded-xl border p-3 ${
                 driverVehicle === 'motorcycle'
@@ -1401,10 +1463,10 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
               }`}
             >
               <div className="font-extrabold text-blue-950 flex items-center gap-1.5">
-                <RealIcon name="moto" alt="Motorbike Plans" className="w-6 h-4" /> Motorbike Plans
+                <RealIcon name="moto" alt="Motorbike Plans" className="w-6 h-4" /> Motorbike
               </div>
               <div className="font-mono font-bold text-sky-900 mt-1">
-                Weekly: K{motoWeeklyFee} · Monthly: K{motoMonthlyFee}
+                K{motoWeeklyFee}/wk · K{motoMonthlyFee}/mo
               </div>
             </div>
             <div
@@ -1415,10 +1477,24 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
               }`}
             >
               <div className="font-extrabold text-blue-950 flex items-center gap-1.5">
-                <RealIcon name="car" alt="Car Plans" className="w-6 h-4" /> Car Plans
+                <RealIcon name="car" alt="Car Plans" className="w-6 h-4" /> Taxi Car
               </div>
               <div className="font-mono font-bold text-blue-900 mt-1">
-                Weekly: K{carWeeklyFee} · Monthly: K{carMonthlyFee}
+                K{carWeeklyFee}/wk · K{carMonthlyFee}/mo
+              </div>
+            </div>
+            <div
+              className={`rounded-xl border p-3 ${
+                driverVehicle === 'truck'
+                  ? 'bg-amber-50 border-amber-600 ring-1 ring-amber-500'
+                  : 'bg-slate-50 border-slate-200 opacity-85'
+              }`}
+            >
+              <div className="font-extrabold text-amber-950 flex items-center gap-1.5">
+                <RealIcon name="truck" alt="Ride Truck Plans" className="w-6 h-4" /> Ride Truck
+              </div>
+              <div className="font-mono font-bold text-amber-900 mt-1">
+                K{truckWeeklyFee}/wk · K{truckMonthlyFee}/mo
               </div>
             </div>
           </div>
@@ -1480,7 +1556,7 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
               className="border border-blue-300 rounded-2xl p-4 bg-white space-y-3.5"
             >
               <div className="text-sm font-extrabold text-blue-950">
-                Choose {isBlocked ? 'Renewal' : 'Subscription'} Plan ({driverVehicle === 'motorcycle' ? 'Motorbike' : 'Car'})
+                Choose {isBlocked ? 'Renewal' : 'Subscription'} Plan ({formatVehicleTypeLabel(driverVehicle)})
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
@@ -1637,11 +1713,17 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
                   <h2 className="text-sm font-extrabold text-blue-950 truncate">{driver.name}</h2>
-                  {driver.vehicleType === 'motorcycle' ? (
-                    <RealIcon name="moto" alt="Motorbike" className="w-6 h-4 shrink-0" />
-                  ) : (
-                    <RealIcon name="car" alt="Car" className="w-6 h-4 shrink-0" />
-                  )}
+                  <RealIcon
+                    name={
+                      driver.vehicleType === 'truck'
+                        ? 'truck'
+                        : driver.vehicleType === 'motorcycle'
+                          ? 'moto'
+                          : 'car'
+                    }
+                    alt={formatVehicleTypeLabel(driver.vehicleType)}
+                    className="w-6 h-4 shrink-0"
+                  />
                 </div>
                 <p className="text-[11px] text-slate-600 truncate">
                   {driver.carModel} · <span className="font-mono font-bold text-blue-950">{driver.carPlate}</span>
@@ -2074,14 +2156,14 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
               <div className="border border-blue-200 rounded-2xl p-4 bg-blue-50/40 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-extrabold text-blue-950 uppercase tracking-wider">
-                    Subscription Plans ({driverVehicle === 'motorcycle' ? 'Motorbike' : 'Car'})
+                    Subscription Plans ({formatVehicleTypeLabel(driverVehicle)})
                   </span>
                   <span className="text-[11px] font-bold text-blue-700">
                     {currentPlanLabel}
                   </span>
                 </div>
 
-                {/* Motorbike (Top) vs Car (Down) Weekly & Monthly Rates */}
+                {/* Motorbike, Taxi Car & Ride Truck Weekly & Monthly Rates */}
                 <div className="space-y-2 text-[11px]">
                   <div
                     className={`rounded-xl border p-2 ${
@@ -2099,7 +2181,16 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
                         : 'bg-white/60 border-blue-100 text-slate-500'
                     }`}
                   >
-                    Car: Weekly K{carWeeklyFee} · Monthly K{carMonthlyFee}
+                    Taxi Car: Weekly K{carWeeklyFee} · Monthly K{carMonthlyFee}
+                  </div>
+                  <div
+                    className={`rounded-xl border p-2 ${
+                      driverVehicle === 'truck'
+                        ? 'bg-white border-amber-500 font-bold text-amber-950'
+                        : 'bg-white/60 border-blue-100 text-slate-500'
+                    }`}
+                  >
+                    Ride Truck: Weekly K{truckWeeklyFee} · Monthly K{truckMonthlyFee}
                   </div>
                 </div>
 

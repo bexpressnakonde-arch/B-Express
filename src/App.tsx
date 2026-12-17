@@ -30,12 +30,14 @@ import type {
   DriverPublic,
   LatLngLiteral,
   PricingSettings,
+  RideCategory,
 } from './types';
 
 const GOOGLE_MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
 
 function AppContent() {
   const [page, setPage] = useState<AppPage>('intro');
+  const [preferredCategory, setPreferredCategory] = useState<RideCategory | undefined>(undefined);
   const [introAutoAdvance, setIntroAutoAdvance] = useState(true);
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -346,8 +348,9 @@ function AppContent() {
           <IntroPage
             config={appConfig}
             autoAdvance={introAutoAdvance}
-            onEnterApp={(targetPage) => {
+            onEnterApp={(targetPage, category) => {
               setIntroAutoAdvance(false);
+              if (category) setPreferredCategory(category);
               setPage(targetPage || 'home');
             }}
           />
@@ -363,13 +366,17 @@ function AppContent() {
             userLocation={homeLocation}
             gpsStatus={homeGpsStatus}
             onRequestPhoneGps={startPhoneGpsWatch}
-            onNavigate={(nextPage) => setPage(nextPage)}
+            onNavigate={(nextPage, category) => {
+              if (category) setPreferredCategory(category);
+              setPage(nextPage);
+            }}
           />
         ) : page === 'customer' ? (
           <CustomerView
             user={user}
             pricing={pricing}
             appConfig={appConfig}
+            initialCategory={preferredCategory}
             onRequireAuth={() => setShowAuthModal(true)}
             onOpenPromos={() => setPage('promos')}
           />
@@ -432,7 +439,7 @@ function AppContent() {
             </div>
 
             <p className="text-xs text-slate-600 leading-relaxed">
-              Sign in with your Google account to request cars or motorbikes, drive in Nakonde, apply for promo codes, or access Admin dispatch.
+              Sign in with your Google account to request motorbikes, taxi cars, or cargo ride trucks, drive in Nakonde, apply for promo codes, or access Admin dispatch.
             </p>
 
             {authError && (

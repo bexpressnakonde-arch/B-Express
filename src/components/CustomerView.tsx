@@ -32,6 +32,7 @@ import {
   calculateNakondeFare,
   computeDriverMatchScore,
   findNearestNakondePlace,
+  formatVehicleTypeLabel,
   getRideCategoryMeta,
   haversineKm,
   isPeakHourActive,
@@ -64,6 +65,7 @@ interface CustomerViewProps {
   user: User | null;
   pricing: PricingSettings;
   appConfig: AppConfig;
+  initialCategory?: RideCategory;
   onRequireAuth: () => void;
   onOpenPromos?: () => void;
 }
@@ -81,6 +83,7 @@ export function CustomerView({
   user,
   pricing,
   appConfig,
+  initialCategory,
   onRequireAuth,
   onOpenPromos,
 }: CustomerViewProps) {
@@ -98,15 +101,19 @@ export function CustomerView({
   const pickupInputRef = useRef<HTMLInputElement | null>(null);
   const dropoffInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Pickup, Dropoff & Ride Segment + Category (Motorbikes on top, Vehicles below)
+  const trucksEnabled = appConfig.trucksEnabled ?? true;
+
+  // Pickup, Dropoff & 3 Ride Categories: Motorbikes, Taxi Cars, and Ride Trucks
   const [pickup, setPickup] = useState<SelectedLocation | null>(null);
   const [dropoff, setDropoff] = useState<SelectedLocation | null>(null);
-  const [rateSegment, setRateSegment] = useState<VehicleType>(() =>
-    appConfig.motorcyclesEnabled ? 'motorcycle' : 'car'
-  );
-  const [rideCategory, setRideCategory] = useState<RideCategory>(() =>
-    appConfig.motorcyclesEnabled ? 'moto_budget' : 'car_economy'
-  );
+  const [rateSegment, setRateSegment] = useState<VehicleType>(() => {
+    if (initialCategory) return getRideCategoryMeta(initialCategory).vehicleType;
+    return appConfig.motorcyclesEnabled ? 'motorcycle' : 'car';
+  });
+  const [rideCategory, setRideCategory] = useState<RideCategory>(() => {
+    if (initialCategory) return initialCategory;
+    return appConfig.motorcyclesEnabled ? 'moto_budget' : 'car_economy';
+  });
   const [routeMetrics, setRouteMetrics] = useState<RouteMetrics | null>(null);
   const [boundaryNotice, setBoundaryNotice] = useState<string | null>(null);
   const [mapClickTarget, setMapClickTarget] = useState<'pickup' | 'dropoff'>('pickup');
@@ -136,13 +143,26 @@ export function CustomerView({
     return () => window.clearInterval(t);
   }, []);
 
-  // Reset motorcycle segment if Admin disables motorcycles
+  // Sync preferred category if user navigated from Home/Intro directly into a category
+  useEffect(() => {
+    if (!initialCategory) return;
+    const meta = getRideCategoryMeta(initialCategory);
+    if (meta.vehicleType === 'motorcycle' && !appConfig.motorcyclesEnabled) return;
+    if (meta.vehicleType === 'truck' && !trucksEnabled) return;
+    setRateSegment(meta.vehicleType);
+    setRideCategory(meta.id);
+  }, [initialCategory, appConfig.motorcyclesEnabled, trucksEnabled]);
+
+  // Reset segment if Admin disables motorbikes or ride trucks
   useEffect(() => {
     if (!appConfig.motorcyclesEnabled && rateSegment === 'motorcycle') {
       setRateSegment('car');
       setRideCategory('car_economy');
+    } else if (!trucksEnabled && rateSegment === 'truck') {
+      setRateSegment('car');
+      setRideCategory('car_economy');
     }
-  }, [appConfig.motorcyclesEnabled, rateSegment]);
+  }, [appConfig.motorcyclesEnabled, trucksEnabled, rateSegment]);
 
   // Check if signed-in rider is using a promo code for the first time
   useEffect(() => {
@@ -369,7 +389,11 @@ export function CustomerView({
       prevStatus !== 'in_progress'
     ) {
       const vehicleLabel =
-        activeRide.driverVehicleType === 'motorcycle' ? 'motorbike' : 'vehicle';
+        activeRide.driverVehicleType === 'truck'
+          ? 'ride truck'
+          : activeRide.driverVehicleType === 'motorcycle'
+            ? 'motorbike'
+            : 'taxi car';
       setVoiceNavActive(true);
       setArrivalCongratulation(null);
       setCustomerNavStartSignal((prev) => prev + 1);
@@ -707,14 +731,12 @@ export function CustomerView({
     }
 
     const activeCatMeta = getRideCategoryMeta(rideCategory);
+    const motoDisabled = !appConfig.motorcyclesEnabled && activeCatMeta.vehicleType === 'motorcycle';
+    const truckDisabled = !trucksEnabled && activeCatMeta.vehicleType === 'truck';
     const effectiveChoice: RequestedVehicleType =
-      !appConfig.motorcyclesEnabled && activeCatMeta.vehicleType === 'motorcycle'
-        ? 'car'
-        : activeCatMeta.vehicleType;
+      motoDisabled || truckDisabled ? 'car' : activeCatMeta.vehicleType;
     const effectiveCategory: RideCategory =
-      !appConfig.motorcyclesEnabled && activeCatMeta.vehicleType === 'motorcycle'
-        ? 'car_economy'
-        : rideCategory;
+      motoDisabled || truckDisabled ? 'car_economy' : rideCategory;
 
     const now = Date.now();
     const eligible = rankEligibleDrivers(
@@ -725,7 +747,13 @@ export function CustomerView({
     );
 
     const nearestDriver = eligible[0]?.driver ?? null;
-    const matchedVehicleType: VehicleType = nearestDriver?.vehicleType || (effectiveChoice === 'motorcycle' ? 'motorcycle' : 'car');
+    const matchedVehicleType: VehicleType =
+      nearestDriver?.vehicleType ||
+      (effectiveChoice === 'truck'
+        ? 'truck'
+        : effectiveChoice === 'motorcycle'
+          ? 'motorcycle'
+          : 'car');
     const matchedFare = calculateNakondeFare(
       pickup.name,
       dropoff.name,
@@ -850,7 +878,8 @@ export function CustomerView({
     const lat = found?.lat ?? activeRide.pickupLat + 0.004;
     const lng = found?.lng ?? activeRide.pickupLng + 0.004;
     const distToPickup = haversineKm({ lat, lng }, { lat: activeRide.pickupLat, lng: activeRide.pickupLng });
-    const speedFactor = (activeRide.driverVehicleType || found?.vehicleType) === 'motorcycle' ? 2.6 : 3.4;
+    const resolvedVType = activeRide.driverVehicleType || found?.vehicleType || 'car';
+    const speedFactor = resolvedVType === 'motorcycle' ? 2.6 : resolvedVType === 'truck' ? 4.4 : 3.4;
     const etaMins = Math.max(1, Math.round(distToPickup * speedFactor));
     return {
       name: activeRide.driverName,
@@ -911,6 +940,7 @@ export function CustomerView({
 
   const carCount = freeStationaryDrivers.filter((d) => (d.vehicleType || 'car') === 'car').length;
   const motoCount = freeStationaryDrivers.filter((d) => d.vehicleType === 'motorcycle').length;
+  const truckCount = freeStationaryDrivers.filter((d) => d.vehicleType === 'truck').length;
 
   return (
     <div className="flex-1 overflow-y-auto bg-blue-50/20">
@@ -1000,8 +1030,20 @@ export function CustomerView({
                   <div>
                     <h3 className="text-lg font-extrabold text-blue-950">
                       {activeRide.status === 'offered'
-                        ? `Request sent to nearest free ${activeRide.requestedVehicleType === 'motorcycle' ? 'motorbike' : 'car'}...`
-                        : `Scanning nearest free, parked ${activeRide.requestedVehicleType === 'motorcycle' ? 'motorbike' : 'car'}...`}
+                        ? `Request sent to nearest free ${
+                            activeRide.requestedVehicleType === 'truck'
+                              ? 'ride truck'
+                              : activeRide.requestedVehicleType === 'motorcycle'
+                                ? 'motorbike'
+                                : 'taxi car'
+                          }...`
+                        : `Scanning nearest free, parked ${
+                            activeRide.requestedVehicleType === 'truck'
+                              ? 'ride truck'
+                              : activeRide.requestedVehicleType === 'motorcycle'
+                                ? 'motorbike'
+                                : 'taxi car'
+                          }...`}
                     </h3>
                     <p className="text-xs text-slate-600 mt-1">
                       Booking accepted. Automatically connecting to the nearest Admin-approved, online, stationary driver not currently on a trip.
@@ -1081,11 +1123,17 @@ export function CustomerView({
                       }`}
                     >
                       {activeRide.status === 'accepted' &&
-                        `${activeRide.driverVehicleType === 'motorcycle' ? 'Motorbike' : 'Driver'} Accepted · Coming to You`}
+                        `${formatVehicleTypeLabel(activeRide.driverVehicleType)} Accepted · Coming to You`}
                       {activeRide.status === 'arriving' &&
-                        `${activeRide.driverVehicleType === 'motorcycle' ? 'Motorbike' : 'Driver'} Reached Pickup`}
+                        `${formatVehicleTypeLabel(activeRide.driverVehicleType)} Reached Pickup`}
                       {activeRide.status === 'in_progress' &&
-                        `${activeRide.driverVehicleType === 'motorcycle' ? 'Motorbike Picked You Up' : 'Ride Started'} · Live Navigation`}
+                        `${
+                          activeRide.driverVehicleType === 'truck'
+                            ? 'Ride Truck Loaded & En Route'
+                            : activeRide.driverVehicleType === 'motorcycle'
+                              ? 'Motorbike Picked You Up'
+                              : 'Ride Started'
+                        } · Live Navigation`}
                     </span>
                     <div className="text-right">
                       <span className="text-lg font-extrabold font-mono tabular-nums text-blue-950">
@@ -1108,9 +1156,11 @@ export function CustomerView({
                       <Navigation className="w-5 h-5 shrink-0 fill-white" />
                       <div className="text-xs leading-snug">
                         <div className="font-extrabold">
-                          {activeRide.driverVehicleType === 'motorcycle'
-                            ? 'Motorbike Picked You Up · Live Google Navigation Active'
-                            : 'Vehicle Picked You Up · Live Google Navigation Active'}
+                          {activeRide.driverVehicleType === 'truck'
+                            ? 'Ride Truck Loaded · Live Google Cargo Navigation Active'
+                            : activeRide.driverVehicleType === 'motorcycle'
+                              ? 'Motorbike Picked You Up · Live Google Navigation Active'
+                              : 'Taxi Car Picked You Up · Live Google Navigation Active'}
                         </div>
                         <div className="text-emerald-100">
                           Heading from {activeRide.pickupName} to {activeRide.dropoffName}
@@ -1133,11 +1183,17 @@ export function CustomerView({
                           <h3 className="text-base font-extrabold text-slate-900 truncate">
                             {activeRide.driverName}
                           </h3>
-                          {activeRide.driverVehicleType === 'motorcycle' ? (
-                            <RealIcon name="moto" alt="Motorbike" className="w-6 h-5 shrink-0" />
-                          ) : (
-                            <RealIcon name="car" alt="Car" className="w-6 h-5 shrink-0" />
-                          )}
+                          <RealIcon
+                            name={
+                              activeRide.driverVehicleType === 'truck'
+                                ? 'truck'
+                                : activeRide.driverVehicleType === 'motorcycle'
+                                  ? 'moto'
+                                  : 'car'
+                            }
+                            alt={formatVehicleTypeLabel(activeRide.driverVehicleType)}
+                            className="w-6 h-5 shrink-0"
+                          />
                         </div>
                         <p className="text-xs font-medium text-slate-600 truncate">
                           {activeRide.driverCar} ·{' '}
@@ -1343,8 +1399,8 @@ export function CustomerView({
                   </h2>
                   <p className="text-xs text-slate-600 mt-0.5">
                     {user
-                      ? `${motoCount} Motorbike${motoCount === 1 ? '' : 's'} · ${carCount} Car${carCount === 1 ? '' : 's'} online · Nakonde & Neighboring Towns`
-                      : 'Nakonde Keywords, Small Google Maps Markings & Neighboring Towns'}
+                      ? `${motoCount} Motorbike${motoCount === 1 ? '' : 's'} · ${carCount} Taxi Car${carCount === 1 ? '' : 's'} · ${truckCount} Ride Truck${truckCount === 1 ? '' : 's'} online`
+                      : 'Motorbikes, Taxi Cars & Ride Trucks · Nakonde & Neighboring Towns'}
                   </p>
                 </div>
                 <button
@@ -1462,11 +1518,11 @@ export function CustomerView({
                   }}
                 />
 
-                {/* Two Distinct Segments Stacked Vertically: Motorbikes ON TOP, Vehicles (Cars) DOWN */}
+                {/* Three Categories in the Customer Panel: Motorbikes, Taxi Cars & Ride Trucks */}
                 <div className="space-y-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="block text-xs font-extrabold text-blue-950 uppercase tracking-wide">
-                      Choose Ride Category (Motorbikes Top · Cars Below)
+                      Choose Category (Motorbikes · Taxi Cars · Ride Trucks)
                     </label>
                     {peakStatus.active ? (
                       <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-[11px] font-extrabold">
@@ -1480,15 +1536,97 @@ export function CustomerView({
                     )}
                   </div>
 
-                  {/* TOP SEGMENT: Motorbikes */}
-                  {appConfig.motorcyclesEnabled && (
-                    <div
-                      className={`rounded-2xl border p-3 space-y-2.5 transition-colors ${
-                        rateSegment === 'motorcycle'
-                          ? 'bg-sky-50/60 border-sky-400'
-                          : 'bg-sky-50/30 border-sky-200'
+                  {/* 3-Category Quick Switcher Tabs */}
+                  <div className="grid grid-cols-3 gap-2">
+                    {appConfig.motorcyclesEnabled && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRateSegment('motorcycle');
+                          if (getRideCategoryMeta(rideCategory).vehicleType !== 'motorcycle') {
+                            setRideCategory('moto_budget');
+                          }
+                        }}
+                        className={`min-h-[54px] px-2.5 py-2 rounded-2xl border-2 text-left transition-all flex items-center gap-2 ${
+                          rateSegment === 'motorcycle'
+                            ? 'bg-sky-600 border-sky-700 text-white shadow-sm'
+                            : 'bg-sky-50/60 hover:bg-sky-100/80 border-sky-200 text-sky-950'
+                        }`}
+                      >
+                        <RealIcon name="moto" alt="Motorbikes" className="w-8 h-6 shrink-0" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-extrabold truncate">Motorbikes</div>
+                          <div
+                            className={`text-[10px] font-semibold truncate ${
+                              rateSegment === 'motorcycle' ? 'text-sky-100' : 'text-sky-700'
+                            }`}
+                          >
+                            {motoCount} online
+                          </div>
+                        </div>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRateSegment('car');
+                        if (getRideCategoryMeta(rideCategory).vehicleType !== 'car') {
+                          setRideCategory('car_economy');
+                        }
+                      }}
+                      className={`min-h-[54px] px-2.5 py-2 rounded-2xl border-2 text-left transition-all flex items-center gap-2 ${
+                        rateSegment === 'car'
+                          ? 'bg-blue-700 border-blue-800 text-white shadow-sm'
+                          : 'bg-blue-50/60 hover:bg-blue-100/80 border-blue-200 text-blue-950'
                       }`}
                     >
+                      <RealIcon name="car" alt="Taxi Cars" className="w-8 h-6 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-extrabold truncate">Taxi Cars</div>
+                        <div
+                          className={`text-[10px] font-semibold truncate ${
+                            rateSegment === 'car' ? 'text-blue-100' : 'text-blue-700'
+                          }`}
+                        >
+                          {carCount} online
+                        </div>
+                      </div>
+                    </button>
+
+                    {trucksEnabled && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRateSegment('truck');
+                          if (getRideCategoryMeta(rideCategory).vehicleType !== 'truck') {
+                            setRideCategory('truck_pickup');
+                          }
+                        }}
+                        className={`min-h-[54px] px-2.5 py-2 rounded-2xl border-2 text-left transition-all flex items-center gap-2 ${
+                          rateSegment === 'truck'
+                            ? 'bg-amber-600 border-amber-700 text-white shadow-sm'
+                            : 'bg-amber-50/70 hover:bg-amber-100/80 border-amber-200 text-amber-950'
+                        }`}
+                      >
+                        <RealIcon name="truck" alt="Ride Trucks" className="w-8 h-6 shrink-0" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-extrabold truncate">Ride Trucks</div>
+                          <div
+                            className={`text-[10px] font-semibold truncate ${
+                              rateSegment === 'truck' ? 'text-amber-100' : 'text-amber-800'
+                            }`}
+                          >
+                            {truckCount} online · Goods
+                          </div>
+                        </div>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* CATEGORY 1: Motorbikes */}
+                  {appConfig.motorcyclesEnabled && rateSegment === 'motorcycle' && (
+                    <div className="rounded-2xl border border-sky-400 bg-sky-50/60 p-3 space-y-2.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-extrabold text-sky-950 flex items-center gap-2">
                           <RealIcon name="moto" alt="Motorbikes" className="w-7 h-5" />
@@ -1565,88 +1703,166 @@ export function CustomerView({
                     </div>
                   )}
 
-                  {/* BOTTOM SEGMENT: Vehicles (Cars) */}
-                  <div
-                    className={`rounded-2xl border p-3 space-y-2.5 transition-colors ${
-                      rateSegment === 'car'
-                        ? 'bg-blue-50/60 border-blue-400'
-                        : 'bg-blue-50/30 border-blue-200'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-extrabold text-blue-950 flex items-center gap-2">
-                        <RealIcon name="car" alt="Vehicles" className="w-7 h-5" />
-                        Vehicles ({appConfig.carButtonText}) · {carCount} online
-                      </span>
-                      <span className="text-[10px] font-extrabold uppercase tracking-wider text-blue-700">
-                        Cheapest → VIP
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                      {RIDE_CATEGORIES.filter((c) => c.vehicleType === 'car').map((cat) => {
-                        const active = rideCategory === cat.id;
-                        const quote = categoryQuotes[cat.id];
-                        return (
-                          <button
-                            key={cat.id}
-                            type="button"
-                            onClick={() => {
-                              setRateSegment('car');
-                              setRideCategory(cat.id);
-                            }}
-                            className={`rounded-2xl border-2 p-3 text-left transition-all flex sm:flex-col items-center sm:items-stretch gap-3 sm:gap-2 ${
-                              active
-                                ? 'bg-white border-blue-700 ring-1 ring-blue-600 shadow-sm'
-                                : 'bg-white/90 border-blue-100 hover:border-blue-300'
-                            }`}
-                          >
-                            <div className="w-24 sm:w-full h-16 sm:h-24 rounded-xl bg-white border border-blue-100 overflow-hidden flex items-center justify-center shrink-0 p-1">
-                              <img
-                                src={cat.image}
-                                alt={cat.name}
-                                referrerPolicy="no-referrer"
-                                className="w-full h-full object-contain"
-                              />
-                            </div>
-                            <div className="flex-1 min-w-0">
-                              <div className="flex items-center justify-between gap-1.5">
-                                <span className="text-xs font-extrabold text-blue-950 truncate">
-                                  {cat.name}
-                                </span>
-                                <span
-                                  className={`text-[10px] font-extrabold uppercase px-1.5 py-0.5 rounded shrink-0 ${
-                                    active
-                                      ? 'bg-blue-700 text-white'
-                                      : 'bg-blue-50 text-blue-800'
-                                  }`}
-                                >
-                                  {cat.tierLabel}
-                                </span>
+                  {/* CATEGORY 2: Taxi Cars */}
+                  {rateSegment === 'car' && (
+                    <div className="rounded-2xl border border-blue-400 bg-blue-50/60 p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-extrabold text-blue-950 flex items-center gap-2">
+                          <RealIcon name="car" alt="Taxi Cars" className="w-7 h-5" />
+                          Taxi Cars ({appConfig.carButtonText}) · {carCount} online
+                        </span>
+                        <span className="text-[10px] font-extrabold uppercase tracking-wider text-blue-700">
+                          Cheapest → VIP
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        {RIDE_CATEGORIES.filter((c) => c.vehicleType === 'car').map((cat) => {
+                          const active = rideCategory === cat.id;
+                          const quote = categoryQuotes[cat.id];
+                          return (
+                            <button
+                              key={cat.id}
+                              type="button"
+                              onClick={() => {
+                                setRateSegment('car');
+                                setRideCategory(cat.id);
+                              }}
+                              className={`rounded-2xl border-2 p-3 text-left transition-all flex sm:flex-col items-center sm:items-stretch gap-3 sm:gap-2 ${
+                                active
+                                  ? 'bg-white border-blue-700 ring-1 ring-blue-600 shadow-sm'
+                                  : 'bg-white/90 border-blue-100 hover:border-blue-300'
+                              }`}
+                            >
+                              <div className="w-24 sm:w-full h-16 sm:h-24 rounded-xl bg-white border border-blue-100 overflow-hidden flex items-center justify-center shrink-0 p-1">
+                                <img
+                                  src={cat.image}
+                                  alt={cat.name}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-full object-contain"
+                                />
                               </div>
-                              <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-1">
-                                {cat.description}
-                              </p>
-                              <div className="mt-1.5 flex items-baseline justify-between gap-2">
-                                <span className="text-[10px] font-semibold text-slate-500">
-                                  {cat.seats}
-                                </span>
-                                <div className="flex items-baseline gap-1">
-                                  {quote.discountZmw > 0 && (
-                                    <span className="text-[10px] font-mono line-through text-slate-400">
-                                      K{quote.originalPriceZmw}
-                                    </span>
-                                  )}
-                                  <span className="text-sm font-mono font-extrabold text-blue-950">
-                                    K{quote.priceZmw}
+                              <div className="flex-1 min-w-0">
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <span className="text-xs font-extrabold text-blue-950 truncate">
+                                    {cat.name}
+                                  </span>
+                                  <span
+                                    className={`text-[10px] font-extrabold uppercase px-1.5 py-0.5 rounded shrink-0 ${
+                                      active
+                                        ? 'bg-blue-700 text-white'
+                                        : 'bg-blue-50 text-blue-800'
+                                    }`}
+                                  >
+                                    {cat.tierLabel}
                                   </span>
                                 </div>
+                                <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-1">
+                                  {cat.description}
+                                </p>
+                                <div className="mt-1.5 flex items-baseline justify-between gap-2">
+                                  <span className="text-[10px] font-semibold text-slate-500">
+                                    {cat.seats}
+                                  </span>
+                                  <div className="flex items-baseline gap-1">
+                                    {quote.discountZmw > 0 && (
+                                      <span className="text-[10px] font-mono line-through text-slate-400">
+                                        K{quote.originalPriceZmw}
+                                      </span>
+                                    )}
+                                    <span className="text-sm font-mono font-extrabold text-blue-950">
+                                      K{quote.priceZmw}
+                                    </span>
+                                  </div>
+                                </div>
                               </div>
-                            </div>
-                          </button>
-                        );
-                      })}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
+                  )}
+
+                  {/* CATEGORY 3: Ride Trucks (Goods & Cargo Hire — Books Nearest Online Ride Truck) */}
+                  {trucksEnabled && rateSegment === 'truck' && (
+                    <div className="rounded-2xl border border-amber-400 bg-amber-50/70 p-3 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-extrabold text-amber-950 flex items-center gap-2">
+                          <RealIcon name="truck" alt="Ride Trucks" className="w-7 h-5" />
+                          Ride Trucks — Hire for Goods &amp; Cargo · {truckCount} online
+                        </span>
+                        <span className="text-[10px] font-extrabold uppercase tracking-wider text-amber-800">
+                          1 Ton → 10 Ton · Nearest Truck
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-amber-900/90">
+                        Select the truck size for your goods, luggage, furniture, or border cargo. Your booking automatically dispatches the nearest available online Ride Truck.
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        {RIDE_CATEGORIES.filter((c) => c.vehicleType === 'truck').map((cat) => {
+                          const active = rideCategory === cat.id;
+                          const quote = categoryQuotes[cat.id];
+                          return (
+                            <button
+                              key={cat.id}
+                              type="button"
+                              onClick={() => {
+                                setRateSegment('truck');
+                                setRideCategory(cat.id);
+                              }}
+                              className={`rounded-2xl border-2 p-3 text-left transition-all flex sm:flex-col items-center sm:items-stretch gap-3 sm:gap-2 ${
+                                active
+                                  ? 'bg-white border-amber-600 ring-1 ring-amber-500 shadow-sm'
+                                  : 'bg-white/95 border-amber-100 hover:border-amber-400'
+                              }`}
+                            >
+                              <div className="w-24 sm:w-full h-16 sm:h-24 rounded-xl bg-white border border-amber-100 overflow-hidden flex items-center justify-center shrink-0 p-1">
+                                <img
+                                  src={cat.image}
+                                  alt={cat.name}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-full object-contain"
+                                />
+                              </div>
+                              <div className="flex-1 min-w-0">
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <span className="text-xs font-extrabold text-amber-950 truncate">
+                                    {cat.name}
+                                  </span>
+                                  <span
+                                    className={`text-[10px] font-extrabold uppercase px-1.5 py-0.5 rounded shrink-0 ${
+                                      active
+                                        ? 'bg-amber-600 text-white'
+                                        : 'bg-amber-50 text-amber-900'
+                                    }`}
+                                  >
+                                    {cat.seats}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-slate-600 mt-0.5 line-clamp-2">
+                                  {cat.description}
+                                </p>
+                                <div className="mt-1.5 flex items-baseline justify-between gap-2">
+                                  <span className="text-[10px] font-semibold text-amber-800">
+                                    {cat.tierLabel}
+                                  </span>
+                                  <div className="flex items-baseline gap-1">
+                                    {quote.discountZmw > 0 && (
+                                      <span className="text-[10px] font-mono line-through text-slate-400">
+                                        K{quote.originalPriceZmw}
+                                      </span>
+                                    )}
+                                    <span className="text-sm font-mono font-extrabold text-amber-950">
+                                      K{quote.priceZmw}
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -1813,21 +2029,29 @@ export function CustomerView({
                     type="button"
                     disabled={requestBusy}
                     onClick={handleRequestRide}
-                    className="w-full min-h-[48px] bg-blue-700 hover:bg-blue-800 active:scale-[0.99] disabled:opacity-60 text-white font-extrabold text-sm rounded-xl shadow-sm transition-all flex items-center justify-center gap-2"
+                    className={`w-full min-h-[48px] active:scale-[0.99] disabled:opacity-60 text-white font-extrabold text-sm rounded-xl shadow-sm transition-all flex items-center justify-center gap-2 ${
+                      estimatedMetrics.vehicleType === 'truck'
+                        ? 'bg-amber-600 hover:bg-amber-700'
+                        : 'bg-blue-700 hover:bg-blue-800'
+                    }`}
                   >
                     {requestBusy
-                      ? `Connecting to Nearest ${estimatedMetrics.vehicleType === 'motorcycle' ? 'Motorbike' : 'Vehicle'}...`
-                      : `${appConfig.requestRideButtonText} · ${estimatedMetrics.categoryName} (K${estimatedMetrics.priceZmw})`}
+                      ? `Connecting to Nearest ${formatVehicleTypeLabel(estimatedMetrics.vehicleType)}...`
+                      : estimatedMetrics.vehicleType === 'truck'
+                        ? `BOOK NEAREST RIDE TRUCK · ${estimatedMetrics.categoryName} (K${estimatedMetrics.priceZmw})`
+                        : `${appConfig.requestRideButtonText} · ${estimatedMetrics.categoryName} (K${estimatedMetrics.priceZmw})`}
                   </button>
 
                   <p className="text-[11px] text-slate-600 text-center flex items-center justify-center gap-1.5">
                     <RealIcon name="shield" alt="Verified" className="w-4 h-4" />
-                    Ride starts immediately once nearest Nakonde driver accepts.
+                    {estimatedMetrics.vehicleType === 'truck'
+                      ? 'Nearest available Nakonde Ride Truck will be dispatched immediately to carry your goods.'
+                      : 'Ride starts immediately once nearest Nakonde driver accepts.'}
                   </p>
                 </div>
               ) : (
-                <div className="space-y-3">
-                  {/* Segment 1 (TOP): Motorbikes Rate Card */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  {/* Category 1: Motorbikes Rate Card */}
                   {appConfig.motorcyclesEnabled && (
                     <div className="border border-sky-200 rounded-2xl p-4 bg-sky-50/40 space-y-2">
                       <div className="flex items-center justify-between">
@@ -1841,31 +2065,39 @@ export function CustomerView({
                       </div>
                       <div className="space-y-1.5 text-xs">
                         {RIDE_CATEGORIES.filter((c) => c.vehicleType === 'motorcycle').map((cat) => (
-                          <div key={cat.id} className="flex items-center justify-between py-1 border-b last:border-b-0 border-sky-100">
-                            <div className="flex items-center gap-2">
+                          <button
+                            key={cat.id}
+                            type="button"
+                            onClick={() => {
+                              setRateSegment('motorcycle');
+                              setRideCategory(cat.id);
+                            }}
+                            className="w-full flex items-center justify-between py-1 border-b last:border-b-0 border-sky-100 hover:text-sky-900 text-left"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
                               <img
                                 src={cat.image}
                                 alt={cat.name}
                                 referrerPolicy="no-referrer"
-                                className="w-9 h-6 rounded bg-white p-0.5 object-contain border border-sky-100"
+                                className="w-9 h-6 rounded bg-white p-0.5 object-contain border border-sky-100 shrink-0"
                               />
-                              <span className="font-semibold text-slate-700">{cat.name}</span>
+                              <span className="font-semibold text-slate-700 truncate">{cat.name}</span>
                             </div>
-                            <span className="font-bold font-mono tabular-nums text-sky-900">
+                            <span className="font-bold font-mono tabular-nums text-sky-900 shrink-0">
                               From K{categoryQuotes[cat.id].priceZmw}
                             </span>
-                          </div>
+                          </button>
                         ))}
                       </div>
                     </div>
                   )}
 
-                  {/* Segment 2 (DOWN): Vehicles (Cars) Rate Card */}
+                  {/* Category 2: Taxi Cars Rate Card */}
                   <div className="border border-blue-200 rounded-2xl p-4 bg-blue-50/40 space-y-2">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-extrabold text-blue-950 flex items-center gap-1.5">
-                        <RealIcon name="car" alt="Cars" className="w-6 h-4" />
-                        Vehicles (Cars) Rates
+                        <RealIcon name="car" alt="Taxi Cars" className="w-6 h-4" />
+                        Taxi Cars Rates
                       </span>
                       <span className="text-[10px] font-bold text-blue-700 uppercase">
                         Cheapest → VIP
@@ -1873,29 +2105,78 @@ export function CustomerView({
                     </div>
                     <div className="space-y-1.5 text-xs">
                       {RIDE_CATEGORIES.filter((c) => c.vehicleType === 'car').map((cat) => (
-                        <div key={cat.id} className="flex items-center justify-between py-1 border-b last:border-b-0 border-blue-100">
-                          <div className="flex items-center gap-2">
+                        <button
+                          key={cat.id}
+                          type="button"
+                          onClick={() => {
+                            setRateSegment('car');
+                            setRideCategory(cat.id);
+                          }}
+                          className="w-full flex items-center justify-between py-1 border-b last:border-b-0 border-blue-100 hover:text-blue-900 text-left"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
                             <img
                               src={cat.image}
                               alt={cat.name}
                               referrerPolicy="no-referrer"
-                              className="w-9 h-6 rounded bg-white p-0.5 object-contain border border-blue-100"
+                              className="w-9 h-6 rounded bg-white p-0.5 object-contain border border-blue-100 shrink-0"
                             />
-                            <span className="font-semibold text-slate-700">{cat.name}</span>
+                            <span className="font-semibold text-slate-700 truncate">{cat.name}</span>
                           </div>
-                          <span className="font-bold font-mono tabular-nums text-blue-950">
+                          <span className="font-bold font-mono tabular-nums text-blue-950 shrink-0">
                             From K{categoryQuotes[cat.id].priceZmw}
                           </span>
-                        </div>
+                        </button>
                       ))}
                       <div className="pt-1 text-[11px] text-slate-600 flex items-center justify-between">
-                        <span>Peak Hours ({peakStatus.windowLabel})</span>
+                        <span>Peak Hours</span>
                         <span className="font-mono font-bold text-amber-800">
                           +{pricing.peakSurchargePercent ?? 5}%
                         </span>
                       </div>
                     </div>
                   </div>
+
+                  {/* Category 3: Ride Trucks Rate Card */}
+                  {trucksEnabled && (
+                    <div className="border border-amber-200 rounded-2xl p-4 bg-amber-50/50 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-extrabold text-amber-950 flex items-center gap-1.5">
+                          <RealIcon name="truck" alt="Ride Trucks" className="w-6 h-4" />
+                          Ride Trucks Rates
+                        </span>
+                        <span className="text-[10px] font-bold text-amber-800 uppercase">
+                          1T → 10T Cargo
+                        </span>
+                      </div>
+                      <div className="space-y-1.5 text-xs">
+                        {RIDE_CATEGORIES.filter((c) => c.vehicleType === 'truck').map((cat) => (
+                          <button
+                            key={cat.id}
+                            type="button"
+                            onClick={() => {
+                              setRateSegment('truck');
+                              setRideCategory(cat.id);
+                            }}
+                            className="w-full flex items-center justify-between py-1 border-b last:border-b-0 border-amber-100 hover:text-amber-950 text-left"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <img
+                                src={cat.image}
+                                alt={cat.name}
+                                referrerPolicy="no-referrer"
+                                className="w-9 h-6 rounded bg-white p-0.5 object-contain border border-amber-100 shrink-0"
+                              />
+                              <span className="font-semibold text-slate-700 truncate">{cat.name}</span>
+                            </div>
+                            <span className="font-bold font-mono tabular-nums text-amber-950 shrink-0">
+                              From K{categoryQuotes[cat.id].priceZmw}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1926,7 +2207,7 @@ export function CustomerView({
                           <div className="min-w-0">
                             <div className="font-bold text-slate-900 truncate">{drv.displayName}</div>
                             <div className="text-[10px] text-slate-500 truncate">
-                              {drv.vehicleType === 'motorcycle' ? 'Motorbike' : 'Car'} · {drv.carPlate}
+                              {formatVehicleTypeLabel(drv.vehicleType)} · {drv.carPlate}
                             </div>
                           </div>
                         </div>
