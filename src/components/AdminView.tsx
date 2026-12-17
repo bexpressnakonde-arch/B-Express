@@ -44,6 +44,7 @@ import {
   NAKONDE_CENTER,
   RIDE_CATEGORIES,
   SEVEN_DAYS_MS,
+  THIRTY_DAYS_MS,
   applyPromoDiscount,
   calculateApproxPromoPayout,
   calculateNakondeFare,
@@ -100,6 +101,16 @@ type AdminSection =
   | 'app_controls'
   | 'admins';
 
+const getTimestampMs = (ts: unknown, fallback = 0): number => {
+  if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+  if (ts && typeof ts === 'object') {
+    const maybe = ts as { toMillis?: () => number; seconds?: number };
+    if (typeof maybe.toMillis === 'function') return maybe.toMillis();
+    if (typeof maybe.seconds === 'number') return maybe.seconds * 1000;
+  }
+  return fallback;
+};
+
 export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }: AdminViewProps) {
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [adminRole, setAdminRole] = useState<'none' | 'sub_admin' | 'top_admin'>('none');
@@ -115,10 +126,16 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
   const [rides, setRides] = useState<RideRecord[]>([]);
   const [subscriptions, setSubscriptions] = useState<SubscriptionRecord[]>([]);
   const [pendingPromoCodes, setPendingPromoCodes] = useState<PromoCodeRecord[]>([]);
+  const [pendingPromoLimit, setPendingPromoLimit] = useState(500);
   const [recentPromoCodes, setRecentPromoCodes] = useState<PromoCodeRecord[]>([]);
   const [searchedPromoCodes, setSearchedPromoCodes] = useState<PromoCodeRecord[]>([]);
   const [promoFetchLimit, setPromoFetchLimit] = useState(200);
   const [totalPromoCount, setTotalPromoCount] = useState<number | null>(null);
+  const [driversLoaded, setDriversLoaded] = useState(false);
+  const [ridesLoaded, setRidesLoaded] = useState(false);
+  const [subsLoaded, setSubsLoaded] = useState(false);
+  const [recentPromosLoaded, setRecentPromosLoaded] = useState(false);
+  const autoDeactivatingPromoIdsRef = useRef<Set<string>>(new Set());
   const [promoFilter, setPromoFilter] = useState<'all' | 'pending' | 'active' | 'paused' | 'rejected'>('all');
   const [promoSearch, setPromoSearch] = useState('');
   const [searchingPromoDb, setSearchingPromoDb] = useState(false);
@@ -145,23 +162,84 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
     for (const p of recentPromoCodes) map.set(p.id, p);
     for (const p of pendingPromoCodes) map.set(p.id, p);
     const merged = Array.from(map.values());
-    const getTsMs = (ts: unknown): number => {
-      if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
-      if (ts && typeof ts === 'object') {
-        const maybe = ts as { toMillis?: () => number; seconds?: number };
-        if (typeof maybe.toMillis === 'function') return maybe.toMillis();
-        if (typeof maybe.seconds === 'number') return maybe.seconds * 1000;
-      }
-      return Number.MAX_SAFE_INTEGER;
-    };
     merged.sort((a, b) => {
       const aPending = a.status === 'pending' ? 0 : 1;
       const bPending = b.status === 'pending' ? 0 : 1;
       if (aPending !== bPending) return aPending - bPending;
-      return getTsMs(b.createdAt) - getTsMs(a.createdAt);
+      return (
+        getTimestampMs(b.createdAt, Number.MAX_SAFE_INTEGER) -
+        getTimestampMs(a.createdAt, Number.MAX_SAFE_INTEGER)
+      );
     });
     return merged;
   }, [pendingPromoCodes, recentPromoCodes, searchedPromoCodes]);
+
+  // Compute 30-day no-income activity window for every promo code
+  const promoActivityById = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        latestIncomeMs: number;
+        clockStartMs: number;
+        daysRemaining: number;
+        isInactiveOverMonth: boolean;
+      }
+    >();
+
+    for (const promo of promoCodes) {
+      let latestIncomeMs = typeof promo.lastIncomeAt === 'number' ? promo.lastIncomeAt : 0;
+
+      const referredDriverIds = new Set<string>();
+      for (const d of drivers) {
+        if (d.referralPromoCode === promo.code) {
+          referredDriverIds.add(d.uid);
+        }
+      }
+
+      for (const r of rides) {
+        if (r.promoCode === promo.code && r.status !== 'cancelled' && (r.priceZmw || 0) > 0) {
+          const rideMs = Math.max(
+            getTimestampMs(r.updatedAt, 0),
+            getTimestampMs(r.createdAt, 0),
+            typeof r.completedAt === 'number' ? r.completedAt : 0
+          );
+          if (rideMs > latestIncomeMs) latestIncomeMs = rideMs;
+        }
+      }
+
+      for (const s of subscriptions) {
+        const matchesPromo = s.promoCode === promo.code || referredDriverIds.has(s.driverId);
+        if (
+          matchesPromo &&
+          (s.status === 'active' || s.status === 'expired') &&
+          (s.amountZmw || 0) > 0
+        ) {
+          const subMs = Math.max(
+            typeof s.startDate === 'number' ? s.startDate : 0,
+            getTimestampMs(s.createdAt, 0)
+          );
+          if (subMs > latestIncomeMs) latestIncomeMs = subMs;
+        }
+      }
+
+      const activatedMs = typeof promo.activatedAt === 'number' ? promo.activatedAt : 0;
+      const createdMs = getTimestampMs(promo.createdAt, 0);
+      const clockStartMs = Math.max(latestIncomeMs, activatedMs) || createdMs;
+      const elapsedMs = clockStartMs > 0 ? Math.max(0, nowMs - clockStartMs) : 0;
+      const remainingMs = Math.max(0, THIRTY_DAYS_MS - elapsedMs);
+      const daysRemaining = Math.ceil(remainingMs / (24 * 60 * 60 * 1000));
+      const isInactiveOverMonth =
+        promo.status === 'active' && clockStartMs > 0 && elapsedMs >= THIRTY_DAYS_MS;
+
+      map.set(promo.id, {
+        latestIncomeMs,
+        clockStartMs,
+        daysRemaining,
+        isInactiveOverMonth,
+      });
+    }
+    return map;
+  }, [promoCodes, drivers, rides, subscriptions, nowMs]);
 
   // UI Helpers
   const [subFilter, setSubFilter] = useState<'pending' | 'active' | 'expired'>('pending');
@@ -319,19 +397,24 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
 
     const unsubDrivers = onSnapshot(
       query(collection(db, 'drivers'), limit(100)),
-      (snap) => setDrivers(snap.docs.map((d) => d.data() as DriverProfile)),
+      (snap) => {
+        setDrivers(snap.docs.map((d) => d.data() as DriverProfile));
+        setDriversLoaded(true);
+      },
       (err) => handleFirestoreError(err, OperationType.LIST, 'drivers')
     );
 
     const unsubSubs = onSnapshot(
       query(collection(db, 'subscriptions'), orderBy('createdAt', 'desc'), limit(100)),
-      (snap) =>
+      (snap) => {
         setSubscriptions(
           snap.docs.map((d) => ({
             id: d.id,
             ...(d.data() as Omit<SubscriptionRecord, 'id'>),
           }))
-        ),
+        );
+        setSubsLoaded(true);
+      },
       (err) => handleFirestoreError(err, OperationType.LIST, 'subscriptions')
     );
 
@@ -350,27 +433,16 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
 
     const unsubRides = onSnapshot(
       query(collection(db, 'rides'), orderBy('createdAt', 'desc'), limit(100)),
-      (snap) =>
+      (snap) => {
         setRides(
           snap.docs.map((d) => ({
             id: d.id,
             ...(d.data() as Omit<RideRecord, 'id'>),
           }))
-        ),
+        );
+        setRidesLoaded(true);
+      },
       (err) => handleFirestoreError(err, OperationType.LIST, 'rides')
-    );
-
-    // Dedicated instant listener for PENDING promo approvals (no orderBy/composite-index delay, never capped by older approved codes)
-    const unsubPendingPromos = onSnapshot(
-      query(collection(db, 'promo_codes'), where('status', '==', 'pending'), limit(500)),
-      (snap) =>
-        setPendingPromoCodes(
-          snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<PromoCodeRecord, 'id'>),
-          }))
-        ),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'promo_codes')
     );
 
     const unsubAlerts = onSnapshot(
@@ -413,12 +485,35 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
       unsubDrivers();
       unsubRides();
       unsubSubs();
-      unsubPendingPromos();
       unsubAlerts();
       unsubAdmins();
       unsubAdverts();
     };
   }, [isAuthorized, isTopAdmin]);
+
+  // Dedicated instant unlimited listener for PENDING promo approvals (auto-expands if queue grows, zero cap)
+  useEffect(() => {
+    if (!isAuthorized || !isTopAdmin) return;
+    const unsubPendingPromos = onSnapshot(
+      query(
+        collection(db, 'promo_codes'),
+        where('status', '==', 'pending'),
+        limit(pendingPromoLimit)
+      ),
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<PromoCodeRecord, 'id'>),
+        }));
+        setPendingPromoCodes(list);
+        if (list.length >= pendingPromoLimit) {
+          setPendingPromoLimit((prev) => prev + 500);
+        }
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'promo_codes')
+    );
+    return unsubPendingPromos;
+  }, [isAuthorized, isTopAdmin, pendingPromoLimit]);
 
   // Expandable unlimited promo codes listener (starts at 200 and expands via Load More without re-subscribing other collections)
   useEffect(() => {
@@ -432,6 +527,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
             ...(d.data() as Omit<PromoCodeRecord, 'id'>),
           }))
         );
+        setRecentPromosLoaded(true);
         void getCountFromServer(collection(db, 'promo_codes'))
           .then((countSnap) => setTotalPromoCount(countSnap.data().count))
           .catch(() => {});
@@ -440,6 +536,71 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
     );
     return unsubRecentPromos;
   }, [isAuthorized, isTopAdmin, promoFetchLimit]);
+
+  // Automatically deactivate any active promo code that stays 30 days (1 month) without generating any income
+  useEffect(() => {
+    if (
+      !isAuthorized ||
+      !isTopAdmin ||
+      !driversLoaded ||
+      !ridesLoaded ||
+      !subsLoaded ||
+      !recentPromosLoaded
+    ) {
+      return;
+    }
+
+    const inactivePromos = promoCodes
+      .filter((p) => {
+        if (p.status !== 'active') return false;
+        if (autoDeactivatingPromoIdsRef.current.has(p.id)) return false;
+        return Boolean(promoActivityById.get(p.id)?.isInactiveOverMonth);
+      })
+      .slice(0, 50);
+
+    if (inactivePromos.length === 0) return;
+
+    const batch = writeBatch(db);
+    for (const promo of inactivePromos) {
+      autoDeactivatingPromoIdsRef.current.add(promo.id);
+      batch.update(doc(db, 'promo_codes', promo.id), {
+        status: 'paused',
+        deactivationReason: 'Auto-deactivated: 30 days with no income generated',
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'promo_codes_public', promo.code), {
+        code: promo.code,
+        ownerUid: promo.requesterUid,
+        discountPercent: promo.discountPercent,
+        commissionPerRideZmw: promo.commissionPerRideZmw,
+        status: 'paused',
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    batch
+      .commit()
+      .then(() => {
+        const deactivatedCodes = inactivePromos.map((p) => p.code).join(', ');
+        setAdminActionMsg(
+          `Auto-deactivated ${inactivePromos.length} inactive promo code${inactivePromos.length === 1 ? '' : 's'} (30 days with no income): ${deactivatedCodes}.`
+        );
+      })
+      .catch(() => {
+        for (const promo of inactivePromos) {
+          autoDeactivatingPromoIdsRef.current.delete(promo.id);
+        }
+      });
+  }, [
+    isAuthorized,
+    isTopAdmin,
+    driversLoaded,
+    ridesLoaded,
+    subsLoaded,
+    recentPromosLoaded,
+    promoCodes,
+    promoActivityById,
+  ]);
 
   // Automatic expiry & block sync for Weekly & Monthly plans
   useEffect(() => {
@@ -937,6 +1098,13 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
 
     try {
       const batch = writeBatch(db);
+      const activationFields =
+        nextStatus === 'active'
+          ? { activatedAt: Date.now(), deactivationReason: '' }
+          : nextStatus === 'paused'
+            ? { deactivationReason: 'Paused by Admin' }
+            : {};
+
       batch.update(doc(db, 'promo_codes', promo.id), {
         code: nextCode,
         status: nextStatus,
@@ -944,6 +1112,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
         commissionPerRideZmw,
         momoNumber,
         reviewedByAdmin: user.email,
+        ...activationFields,
         updatedAt: serverTimestamp(),
       });
 
@@ -965,7 +1134,23 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
         batch.delete(pubRef);
       }
 
+      // Mark matching unread promo approval notifications as read when Admin acts on the promo code
+      if (nextStatus !== 'pending') {
+        for (const alert of adminAlerts) {
+          if (
+            !alert.read &&
+            alert.alertType === 'promo_approval' &&
+            (alert.reason.includes(promo.code) || alert.reason.includes(nextCode))
+          ) {
+            batch.update(doc(db, 'admin_alerts', alert.id), { read: true });
+          }
+        }
+      }
+
       await batch.commit();
+      if (nextStatus === 'active') {
+        autoDeactivatingPromoIdsRef.current.delete(promo.id);
+      }
       setPromoEdits((prev) => {
         const next = { ...prev };
         delete next[promo.id];
@@ -1027,6 +1212,8 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
         paidOutZmw: 0,
         status: 'active',
         reviewedByAdmin: user.email,
+        activatedAt: Date.now(),
+        deactivationReason: '',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1749,13 +1936,44 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
           </div>
         )}
 
-        {/* Unread Security Alert / Admin Request Notification Banner (Top Admin Only) */}
+        {/* Direct Pending Promo Code Approval Notification Banner (Top Admin Only) */}
+        {isTopAdmin && pendingPromoCodes.length > 0 && activeSection !== 'promos' && (
+          <div className="bg-amber-50 border-2 border-amber-400 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+            <div className="flex items-center gap-2.5 text-amber-950 text-xs font-bold">
+              <RealIcon name="promoGift" alt="Pending Promo" className="w-5 h-5 shrink-0" />
+              <span>
+                {pendingPromoCodes.length} new promo code{pendingPromoCodes.length === 1 ? ' is' : 's are'}{' '}
+                <span className="underline">Pending Approval</span> right now (
+                <span className="font-mono font-extrabold">
+                  {pendingPromoCodes
+                    .slice(0, 4)
+                    .map((p) => p.code)
+                    .join(', ')}
+                  {pendingPromoCodes.length > 4 ? ` +${pendingPromoCodes.length - 4} more` : ''}
+                </span>
+                ) — approve immediately!
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSection('promos');
+                setPromoFilter('pending');
+              }}
+              className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold rounded-lg shrink-0"
+            >
+              Approve Promo Codes Now
+            </button>
+          </div>
+        )}
+
+        {/* Unread Security Alert / Admin Request / Promo Approval Notification Banner (Top Admin Only) */}
         {isTopAdmin && kpis.unreadAlerts > 0 && activeSection !== 'alerts' && (
           <div className="bg-red-50 border border-red-200 rounded-2xl px-4 py-3 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 text-red-800 text-xs font-bold">
               <RealIcon name="shield" alt="Alert" className="w-5 h-5 shrink-0" />
               <span>
-                {kpis.unreadAlerts} unread security alert{kpis.unreadAlerts === 1 ? '' : 's'} / admin access request{kpis.unreadAlerts === 1 ? '' : 's'}.
+                {kpis.unreadAlerts} unread alert{kpis.unreadAlerts === 1 ? '' : 's'} (promo code approvals, security alerts &amp; admin requests).
               </span>
             </div>
             <button
@@ -2729,7 +2947,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                   Promo Codes, Instant Approvals &amp; Payouts ({totalPromoCount ?? promoCodes.length})
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  New promo code requests appear instantly at the top for approval with no limit on how many promo codes can be created or active.
+                  Unlimited promo codes (no number limit). New creator promo codes show immediately as Pending Approval with direct Admin alerts, and any active promo code generating zero income for 30 days is automatically deactivated.
                 </p>
               </div>
               <button
@@ -2855,7 +3073,7 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                     { id: 'all', label: `All (${promoCodes.length})` },
                     { id: 'pending', label: `Pending Approval (${pendingCount})` },
                     { id: 'active', label: `Active (${activeCount})` },
-                    { id: 'paused', label: `Paused (${pausedCount})` },
+                    { id: 'paused', label: `Deactivated / Paused (${pausedCount})` },
                     { id: 'rejected', label: `Rejected (${rejectedCount})` },
                   ] as const
                 ).map((tab) => (
@@ -2974,14 +3192,15 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                     promo.socialLink
                   );
                   const isHighReach = promo.followersCount >= 10000;
+                  const activity = promoActivityById.get(promo.id);
 
                   return (
                     <div
                       key={promo.id}
                       className={`bg-white rounded-2xl p-4 space-y-3.5 border ${
                         promo.status === 'pending'
-                          ? 'border-blue-400 ring-1 ring-blue-200'
-                          : promo.status === 'rejected'
+                          ? 'border-amber-400 ring-1 ring-amber-200'
+                          : promo.status === 'rejected' || promo.status === 'paused'
                             ? 'border-red-200 bg-red-50/15'
                             : 'border-blue-100'
                       }`}
@@ -2997,12 +3216,29 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                                 promo.status === 'active'
                                   ? 'bg-emerald-100 text-emerald-800'
                                   : promo.status === 'pending'
-                                    ? 'bg-blue-100 text-blue-800'
+                                    ? 'bg-amber-100 text-amber-900 border border-amber-300'
                                     : 'bg-red-100 text-red-800'
                               }`}
                             >
-                              {promo.status}
+                              {promo.status === 'pending'
+                                ? 'Pending Approval'
+                                : promo.status === 'paused'
+                                  ? promo.deactivationReason
+                                    ? 'Deactivated (30d No Income)'
+                                    : 'Paused'
+                                  : promo.status}
                             </span>
+                            {promo.status === 'active' && activity && (
+                              <span
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                                  activity.daysRemaining <= 5
+                                    ? 'bg-amber-50 border-amber-300 text-amber-900'
+                                    : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                }`}
+                              >
+                                {activity.daysRemaining}d left in 30d income window
+                              </span>
+                            )}
                             {promo.lastPayoutMethod && (promo.lastPayoutAmountZmw || 0) > 0 && (
                               <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-900">
                                 Last Paid: K{promo.lastPayoutAmountZmw} via{' '}
@@ -3013,6 +3249,11 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                           <div className="text-xs font-bold text-slate-800 mt-0.5">
                             {promo.requesterName} · {promo.requesterPhone}
                           </div>
+                          {promo.status === 'paused' && promo.deactivationReason && (
+                            <div className="text-[11px] font-semibold text-red-700 mt-1">
+                              {promo.deactivationReason} — click Accept / Reactivate to start a fresh 30-day window.
+                            </div>
+                          )}
                         </div>
 
                         <div className="text-right text-xs bg-blue-50 border border-blue-100 rounded-xl px-3 py-1.5">
@@ -4374,9 +4615,13 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                 ) : (
                   <div className="space-y-3">
                     {adminAlerts.map((alert) => {
+                      const isPromoApprovalAlert =
+                        alert.alertType === 'promo_approval' ||
+                        alert.reason.toLowerCase().includes('promo code');
                       const isAccessRequest =
-                        alert.alertType === 'admin_request' ||
-                        alert.reason.toLowerCase().includes('admin access request');
+                        !isPromoApprovalAlert &&
+                        (alert.alertType === 'admin_request' ||
+                          alert.reason.toLowerCase().includes('admin access request'));
                       const alertEmailLower = (alert.email || '').trim().toLowerCase();
                       const alreadySubAdmin = subAdmins.some(
                         (sa) => sa.email.toLowerCase() === alertEmailLower
@@ -4387,13 +4632,17 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                         <div
                           key={alert.id}
                           className={`bg-white rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 border ${
-                            isAccessRequest
+                            isPromoApprovalAlert
                               ? alert.read
-                                ? 'border-blue-200 bg-blue-50/20'
-                                : 'border-amber-400 bg-amber-50/40'
-                              : alert.read
-                                ? 'border-blue-100 opacity-80'
-                                : 'border-red-300 bg-red-50/30'
+                                ? 'border-blue-200 bg-blue-50/15'
+                                : 'border-blue-400 bg-blue-50/40'
+                              : isAccessRequest
+                                ? alert.read
+                                  ? 'border-blue-200 bg-blue-50/20'
+                                  : 'border-amber-400 bg-amber-50/40'
+                                : alert.read
+                                  ? 'border-blue-100 opacity-80'
+                                  : 'border-red-300 bg-red-50/30'
                           }`}
                         >
                           <div className="flex items-center gap-3 min-w-0">
@@ -4402,7 +4651,11 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                               alt={alert.name}
                               referrerPolicy="no-referrer"
                               className={`w-10 h-10 rounded-full object-cover border-2 shrink-0 ${
-                                isAccessRequest ? 'border-amber-400' : 'border-red-200'
+                                isPromoApprovalAlert
+                                  ? 'border-blue-400'
+                                  : isAccessRequest
+                                    ? 'border-amber-400'
+                                    : 'border-red-200'
                               }`}
                             />
                             <div className="min-w-0">
@@ -4412,14 +4665,20 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                                 </span>
                                 <span
                                   className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded ${
-                                    isAccessRequest
-                                      ? 'bg-amber-100 text-amber-900'
-                                      : 'bg-red-100 text-red-800'
+                                    isPromoApprovalAlert
+                                      ? 'bg-blue-100 text-blue-900'
+                                      : isAccessRequest
+                                        ? 'bg-amber-100 text-amber-900'
+                                        : 'bg-red-100 text-red-800'
                                   }`}
                                 >
-                                  {isAccessRequest ? 'Admin Request' : 'Unauthorized Attempt'}
+                                  {isPromoApprovalAlert
+                                    ? 'Promo Approval'
+                                    : isAccessRequest
+                                      ? 'Admin Request'
+                                      : 'Unauthorized Attempt'}
                                 </span>
-                                {alreadySubAdmin && (
+                                {!isPromoApprovalAlert && alreadySubAdmin && (
                                   <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
                                     Sub-Admin Active
                                   </span>
@@ -4427,7 +4686,11 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                               </div>
                               <div
                                 className={`text-xs font-semibold mt-0.5 ${
-                                  isAccessRequest ? 'text-amber-900' : 'text-red-700'
+                                  isPromoApprovalAlert
+                                    ? 'text-blue-900'
+                                    : isAccessRequest
+                                      ? 'text-amber-900'
+                                      : 'text-red-700'
                                 }`}
                               >
                                 {alert.reason}
@@ -4436,18 +4699,33 @@ export function AdminView({ user, pricing, appConfig, onRequireAuth, onSignOut }
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2 shrink-0">
-                            {!alreadySubAdmin && !isMainAdminEmail && (
+                            {isPromoApprovalAlert ? (
                               <button
                                 type="button"
-                                disabled={savingSubAdmin}
-                                onClick={() =>
-                                  void handleAddSubAdmin(alert.email, alert.name, alert.id)
-                                }
-                                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-extrabold rounded-lg inline-flex items-center gap-1 whitespace-nowrap"
+                                onClick={() => {
+                                  if (!alert.read) void handleMarkAlertRead(alert.id);
+                                  setSection('promos');
+                                  setPromoFilter('pending');
+                                }}
+                                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold rounded-lg inline-flex items-center gap-1 whitespace-nowrap"
                               >
-                                <UserPlus className="w-3.5 h-3.5" />
-                                Approve as Sub-Admin (Subs Only)
+                                <Check className="w-3.5 h-3.5" />
+                                Review &amp; Approve Promo
                               </button>
+                            ) : (
+                              !alreadySubAdmin && !isMainAdminEmail && (
+                                <button
+                                  type="button"
+                                  disabled={savingSubAdmin}
+                                  onClick={() =>
+                                    void handleAddSubAdmin(alert.email, alert.name, alert.id)
+                                  }
+                                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-extrabold rounded-lg inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <UserPlus className="w-3.5 h-3.5" />
+                                  Approve as Sub-Admin (Subs Only)
+                                </button>
+                              )
                             )}
                             {!alert.read && (
                               <button

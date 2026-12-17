@@ -111,7 +111,7 @@
         "name": { "type": "string", "maxLength": 100 },
         "photoUrl": { "type": "string", "maxLength": 500 },
         "reason": { "type": "string", "maxLength": 160 },
-        "alertType": { "type": "string", "enum": ["unauthorized_attempt", "admin_request"] },
+        "alertType": { "type": "string", "enum": ["unauthorized_attempt", "admin_request", "promo_approval"] },
         "read": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -140,6 +140,9 @@
         "lastPayoutAmountZmw": { "type": "number" },
         "status": { "type": "string", "enum": ["pending", "active", "rejected", "paused"] },
         "reviewedByAdmin": { "type": "string", "maxLength": 160 },
+        "activatedAt": { "type": "number" },
+        "lastIncomeAt": { "type": "number" },
+        "deactivationReason": { "type": "string", "maxLength": 160 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

@@ -152,7 +152,7 @@ export interface AdminAlert {
   name: string;
   photoUrl: string;
   reason: string;
-  alertType?: 'unauthorized_attempt' | 'admin_request';
+  alertType?: 'unauthorized_attempt' | 'admin_request' | 'promo_approval';
   read: boolean;
   createdAt?: unknown;
 }
@@ -179,6 +179,9 @@ export interface PromoCodeRecord {
   lastPayoutAmountZmw?: number;
   status: PromoStatus;
   reviewedByAdmin: string;
+  activatedAt?: number;
+  lastIncomeAt?: number;
+  deactivationReason?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

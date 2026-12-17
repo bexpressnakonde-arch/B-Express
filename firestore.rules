@@ -179,7 +179,7 @@ service cloud.firestore {
         data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
         data.photoUrl is string && data.photoUrl.size() <= 500 &&
         data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 160 &&
-        (!('alertType' in data.keys()) || data.alertType in ['unauthorized_attempt', 'admin_request']) &&
+        (!('alertType' in data.keys()) || data.alertType in ['unauthorized_attempt', 'admin_request', 'promo_approval']) &&
         data.read is bool &&
         data.createdAt is timestamp;
     }
@@ -195,7 +195,7 @@ service cloud.firestore {
           'requesterUid', 'requesterName', 'requesterEmail', 'requesterPhone', 'momoNumber',
           'socialPlatform', 'socialHandle', 'socialLink', 'engagementSummary', 'followersCount', 'code',
           'discountPercent', 'commissionPerRideZmw', 'paidOutZmw', 'lastPayoutMethod', 'lastPayoutAmountZmw',
-          'status', 'reviewedByAdmin', 'createdAt', 'updatedAt'
+          'status', 'reviewedByAdmin', 'activatedAt', 'lastIncomeAt', 'deactivationReason', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.requesterUid) &&
         data.requesterName is string && data.requesterName.size() >= 2 && data.requesterName.size() <= 100 &&
@@ -215,6 +215,9 @@ service cloud.firestore {
         (!('lastPayoutAmountZmw' in data.keys()) || (data.lastPayoutAmountZmw is number && data.lastPayoutAmountZmw >= 0 && data.lastPayoutAmountZmw <= 1000000)) &&
         data.status in ['pending', 'active', 'rejected', 'paused'] &&
         data.reviewedByAdmin is string && data.reviewedByAdmin.size() <= 160 &&
+        (!('activatedAt' in data.keys()) || (data.activatedAt is number && data.activatedAt >= 0)) &&
+        (!('lastIncomeAt' in data.keys()) || (data.lastIncomeAt is number && data.lastIncomeAt >= 0)) &&
+        (!('deactivationReason' in data.keys()) || (data.deactivationReason is string && data.deactivationReason.size() <= 160)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }

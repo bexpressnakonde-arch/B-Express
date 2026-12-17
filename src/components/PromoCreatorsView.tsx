@@ -1,13 +1,14 @@
 import { type FormEvent, useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
-  addDoc,
   collection,
+  doc,
   limit,
   onSnapshot,
   query,
   serverTimestamp,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   Clock,
@@ -85,7 +86,12 @@ export function PromoCreatorsView({ user, config, onRequireAuth }: PromoCreators
           id: d.id,
           ...(d.data() as Omit<PromoCodeRecord, 'id'>),
         }));
-        list.sort((a, b) => getCreatedAtMs(b.createdAt) - getCreatedAtMs(a.createdAt));
+        list.sort((a, b) => {
+          const aPending = a.status === 'pending' ? 0 : 1;
+          const bPending = b.status === 'pending' ? 0 : 1;
+          if (aPending !== bPending) return aPending - bPending;
+          return getCreatedAtMs(b.createdAt) - getCreatedAtMs(a.createdAt);
+        });
         setMyPromos(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'promo_codes')
@@ -151,8 +157,13 @@ export function PromoCreatorsView({ user, config, onRequireAuth }: PromoCreators
     const cleanCode = sanitizePromoCode(desiredCode);
     const followers = Number(followersCount);
 
-    if (!requesterName.trim() || !requesterPhone.trim() || !momoNumber.trim() || !socialHandle.trim()) {
-      setFormError('Please enter your name, phone, Mobile Money number, and social handle.');
+    const cleanName = requesterName.trim();
+    const cleanPhone = requesterPhone.trim();
+    const cleanMomo = momoNumber.trim();
+    const cleanHandle = socialHandle.trim();
+
+    if (cleanName.length < 2 || cleanPhone.length < 6 || cleanMomo.length < 6 || cleanHandle.length < 2) {
+      setFormError('Please enter a valid full name, phone (6+ digits), Mobile Money number (6+ digits), and social handle.');
       return;
     }
     const cleanSocialLink = socialLink.trim() ? sanitizeSafeHttpUrl(socialLink) : null;
@@ -171,14 +182,27 @@ export function PromoCreatorsView({ user, config, onRequireAuth }: PromoCreators
 
     setSubmitting(true);
     try {
-      await addDoc(collection(db, 'promo_codes'), {
+      const batch = writeBatch(db);
+      const promoRef = doc(collection(db, 'promo_codes'));
+      const alertRef = doc(collection(db, 'admin_alerts'));
+      const safeEmail =
+        user.email && user.email.trim().length >= 3
+          ? user.email.trim().slice(0, 160)
+          : 'creator@bexpress.zm';
+      const alertReason =
+        `New promo code ${cleanCode} pending approval — ${cleanName} (${socialPlatform} ${cleanHandle})`.slice(
+          0,
+          160
+        );
+
+      batch.set(promoRef, {
         requesterUid: user.uid,
-        requesterName: requesterName.trim(),
-        requesterEmail: user.email || '',
-        requesterPhone: requesterPhone.trim(),
-        momoNumber: momoNumber.trim(),
+        requesterName: cleanName.slice(0, 100),
+        requesterEmail: (user.email || '').slice(0, 160),
+        requesterPhone: cleanPhone.slice(0, 32),
+        momoNumber: cleanMomo.slice(0, 32),
         socialPlatform,
-        socialHandle: socialHandle.trim(),
+        socialHandle: cleanHandle.slice(0, 160),
         ...(cleanSocialLink ? { socialLink: cleanSocialLink } : {}),
         ...(engagementSummary.trim()
           ? { engagementSummary: engagementSummary.trim().slice(0, 160) }
@@ -193,9 +217,22 @@ export function PromoCreatorsView({ user, config, onRequireAuth }: PromoCreators
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+
+      batch.set(alertRef, {
+        uid: user.uid,
+        email: safeEmail,
+        name: cleanName.slice(0, 100),
+        photoUrl: (user.photoURL || '').slice(0, 500),
+        reason: alertReason,
+        alertType: 'promo_approval',
+        read: false,
+        createdAt: serverTimestamp(),
+      });
+
+      await batch.commit();
       setDesiredCode('');
       setFormMsg(
-        `Promo code ${cleanCode} sent directly to Admin for instant approval! You can submit as many promo codes as you need.`
+        `Promo code ${cleanCode} is now shown below as Pending Approval, and a direct notification has been sent to Admin for instant approval. No limit on promo codes — active codes stay live while generating income (auto-deactivates after 30 days with no income).`
       );
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'promo_codes');
@@ -293,8 +330,9 @@ export function PromoCreatorsView({ user, config, onRequireAuth }: PromoCreators
               Request a Promo Code
             </h2>
             <p className="text-xs text-slate-600 mt-1">
-              Admin approves creators with strong social media followings. Both riders and drivers get{' '}
-              <span className="font-bold text-blue-800">{config.defaultPromoDiscountPercent}% off</span> when they enter your code.
+              Create unlimited promo codes — each code immediately appears as{' '}
+              <span className="font-bold text-amber-800">Pending Approval</span> and sends a direct notification to Admin. Both riders and drivers get{' '}
+              <span className="font-bold text-blue-800">{config.defaultPromoDiscountPercent}% off</span>. Active codes automatically deactivate after 30 days with no income generated.
             </p>
           </div>
 
@@ -475,7 +513,13 @@ export function PromoCreatorsView({ user, config, onRequireAuth }: PromoCreators
                   return (
                     <div
                       key={promo.id}
-                      className="border border-blue-100 rounded-2xl p-4 bg-blue-50/30 space-y-3"
+                      className={`border rounded-2xl p-4 space-y-3 ${
+                        promo.status === 'pending'
+                          ? 'border-amber-300 bg-amber-50/40'
+                          : promo.status === 'paused'
+                            ? 'border-red-200 bg-red-50/20'
+                            : 'border-blue-100 bg-blue-50/30'
+                      }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
@@ -488,11 +532,19 @@ export function PromoCreatorsView({ user, config, onRequireAuth }: PromoCreators
                                 promo.status === 'active'
                                   ? 'bg-emerald-100 text-emerald-800'
                                   : promo.status === 'pending'
-                                    ? 'bg-blue-100 text-blue-800'
+                                    ? 'bg-amber-100 text-amber-900 border border-amber-300'
                                     : 'bg-red-100 text-red-800'
                               }`}
                             >
-                              {promo.status}
+                              {promo.status === 'pending'
+                                ? 'Pending Approval'
+                                : promo.status === 'paused'
+                                  ? promo.deactivationReason
+                                    ? 'Deactivated (30d No Income)'
+                                    : 'Deactivated / Paused'
+                                  : promo.status === 'active'
+                                    ? 'Active'
+                                    : 'Rejected'}
                             </span>
                           </div>
                           <div className="text-xs text-slate-600 mt-0.5 flex flex-wrap items-center gap-2">
@@ -541,6 +593,27 @@ export function PromoCreatorsView({ user, config, onRequireAuth }: PromoCreators
                           </div>
                         </div>
                       </div>
+
+                      {promo.status === 'pending' && (
+                        <div className="bg-amber-100/70 border border-amber-300 rounded-xl px-3 py-2 text-xs font-semibold text-amber-950 flex items-center gap-2">
+                          <Clock className="w-3.5 h-3.5 text-amber-800 shrink-0" />
+                          <span>
+                            Pending Approval — Notification sent directly to Admin for instant review.
+                          </span>
+                        </div>
+                      )}
+
+                      {promo.status === 'paused' && promo.deactivationReason && (
+                        <div className="bg-red-50 border border-red-200 rounded-xl px-3 py-2 text-xs font-semibold text-red-800">
+                          {promo.deactivationReason}
+                        </div>
+                      )}
+
+                      {promo.status === 'active' && (
+                        <div className="text-[11px] text-emerald-800 bg-emerald-50/80 border border-emerald-200 rounded-xl px-3 py-1.5 font-medium">
+                          Live &amp; Active — stays active as long as it generates rides or driver subscriptions (auto-deactivates after 30 days with zero income).
+                        </div>
+                      )}
 
                       <div className="grid grid-cols-3 gap-2 text-xs bg-white border border-blue-100 rounded-xl p-3">
                         <div>
