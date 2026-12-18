@@ -5,6 +5,10 @@ import {
   LOCAL_GOOGLE_MAPS_KEYWORDS,
   NAKONDE_PLACES,
 } from '../data/nakondePlaces';
+import {
+  createPhoneLocationFix,
+  parseWhatsAppLocationText,
+} from '../utils/phoneLocation';
 import type { NakondePlace } from '../types';
 
 export interface SelectedLocation {
@@ -82,6 +86,12 @@ export function NakondeSearchBox({
     );
   }, [queryText]);
 
+  const parsedWhatsAppFix = useMemo(() => {
+    const coords = parseWhatsAppLocationText(queryText);
+    if (!coords) return null;
+    return createPhoneLocationFix(coords.lat, coords.lng, { source: 'whatsapp_link' });
+  }, [queryText]);
+
   const matchingLocalKeywords = useMemo(() => {
     const q = queryText.trim().toLowerCase();
     if (!q) return [...LOCAL_GOOGLE_MAPS_KEYWORDS];
@@ -112,7 +122,7 @@ export function NakondeSearchBox({
   };
 
   const isGreen = accent === 'dropoff';
-  const noResults = queryText.trim().length >= 2 && localMatches.length === 0;
+  const noResults = !parsedWhatsAppFix && queryText.trim().length >= 2 && localMatches.length === 0;
 
   return (
     <div ref={containerRef} className="relative">
@@ -190,6 +200,36 @@ export function NakondeSearchBox({
 
       {isOpen && (
         <div className="absolute left-0 right-0 mt-1.5 bg-white border border-blue-200 rounded-xl shadow-xl z-40 max-h-80 overflow-y-auto divide-y divide-blue-50">
+          {parsedWhatsAppFix && (
+            <button
+              type="button"
+              onClick={() => {
+                onSelect({
+                  name: parsedWhatsAppFix.label,
+                  lat: parsedWhatsAppFix.lat,
+                  lng: parsedWhatsAppFix.lng,
+                  zone: parsedWhatsAppFix.zone,
+                  category: 'WhatsApp Location Pin',
+                });
+                setQueryText(parsedWhatsAppFix.label);
+                setIsOpen(false);
+              }}
+              className="w-full text-left px-3.5 py-2.5 bg-emerald-50 hover:bg-emerald-100 flex items-center gap-2.5 transition-colors"
+            >
+              <span className="w-6 h-6 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                <MapPin className="w-3.5 h-3.5" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-extrabold text-emerald-950 truncate">
+                  Pin {parsedWhatsAppFix.label}
+                </div>
+                <div className="text-[11px] font-mono text-emerald-800">
+                  {parsedWhatsAppFix.lat.toFixed(6)}, {parsedWhatsAppFix.lng.toFixed(6)}
+                </div>
+              </div>
+            </button>
+          )}
+
           {onUseCurrentLocation && (
             <button
               type="button"
@@ -197,19 +237,19 @@ export function NakondeSearchBox({
                 onUseCurrentLocation();
                 setIsOpen(false);
               }}
-              className="w-full text-left px-3.5 py-2.5 bg-blue-50/70 hover:bg-blue-100/70 flex items-center gap-2.5 transition-colors"
+              className="w-full text-left px-3.5 py-2.5 bg-emerald-50/70 hover:bg-emerald-100/70 flex items-center gap-2.5 transition-colors"
             >
-              <span className="w-6 h-6 rounded-lg bg-blue-700 text-white flex items-center justify-center shrink-0">
+              <span className="w-6 h-6 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
                 <Crosshair className="w-3.5 h-3.5" />
               </span>
               <div className="min-w-0 flex-1">
-                <div className="text-xs font-extrabold text-blue-950">
+                <div className="text-xs font-extrabold text-emerald-950">
                   {currentLocationLoading
-                    ? 'Asking Location Permission...'
-                    : 'Allow & Pin My Current Location (Optional)'}
+                    ? 'Pulling Phone GPS Location...'
+                    : 'Share Current Location (Phone GPS · WhatsApp Style)'}
                 </div>
-                <div className="text-[11px] text-blue-700">
-                  Or type where you are below instead of using GPS
+                <div className="text-[11px] text-emerald-800">
+                  Pull exact phone GPS, share on WhatsApp, or paste a WhatsApp location link
                 </div>
               </div>
             </button>

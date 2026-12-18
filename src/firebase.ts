@@ -1,14 +1,63 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  browserLocalPersistence,
+  browserSessionPersistence,
+  getAuth,
+  GoogleAuthProvider,
+  inMemoryPersistence,
+  indexedDBLocalPersistence,
+  setPersistence,
+} from 'firebase/auth';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  type Firestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+function createResilientFirestore(): Firestore {
+  try {
+    // Auto-detect long polling ensures reliable real-time sync in Android/iOS WebViews,
+    // third-party iframes, and restricted mobile carrier networks.
+    return initializeFirestore(
+      app,
+      { experimentalAutoDetectLongPolling: true },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+}
+
+export const db = createResilientFirestore();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+// Gracefully fall back Auth persistence when IndexedDB or localStorage is restricted
+// inside sandboxed third-party iframes or embedded WebViews.
+async function ensureAuthPersistence() {
+  const candidates = [
+    indexedDBLocalPersistence,
+    browserLocalPersistence,
+    browserSessionPersistence,
+    inMemoryPersistence,
+  ];
+  for (const persistence of candidates) {
+    try {
+      await setPersistence(auth, persistence);
+      return;
+    } catch {
+      // Try next supported persistence layer
+    }
+  }
+}
+
+void ensureAuthPersistence();
 
 export enum OperationType {
   CREATE = 'create',

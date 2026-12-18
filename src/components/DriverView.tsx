@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   Power,
   Search,
+  Share2,
   Upload,
 } from 'lucide-react';
 import { RealIcon } from './RealIcon';
@@ -35,6 +36,7 @@ import {
   haversineKm,
   isInsideNakondeBounds,
   isSubscriptionCurrentlyActive,
+  formatPromoCodeWithBX,
   sanitizePromoCode,
   searchNakondePlaces,
 } from '../data/nakondePlaces';
@@ -54,6 +56,11 @@ import type {
 import { NakondeMap } from './NakondeMap';
 import { NavigationDirectionsCard } from './NavigationDirectionsCard';
 import { SubscriptionCalendar } from './SubscriptionCalendar';
+import { WhatsAppLocationSheet } from './WhatsAppLocationSheet';
+import {
+  type PhoneLocationFix,
+  createPhoneLocationFix,
+} from '../utils/phoneLocation';
 import {
   speakNavigationEnd,
   unlockVoiceNavigationAudio,
@@ -64,11 +71,18 @@ interface DriverViewProps {
   pricing: PricingSettings;
   appConfig: AppConfig;
   onRequireAuth: () => void;
+  onSubscriptionRequested?: (sub: SubscriptionRecord) => void;
 }
 
 type DriverTab = 'dispatch' | 'subscription';
 
-export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverViewProps) {
+export function DriverView({
+  user,
+  pricing,
+  appConfig,
+  onRequireAuth,
+  onSubscriptionRequested,
+}: DriverViewProps) {
   const [driver, setDriver] = useState<DriverProfile | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(true);
   const [activeTab, setActiveTab] = useState<DriverTab>('dispatch');
@@ -101,8 +115,11 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
   const [subscriptions, setSubscriptions] = useState<SubscriptionRecord[]>([]);
   const [routeMetrics, setRouteMetrics] = useState<RouteMetrics | null>(null);
 
-  // Driver GPS Auto-scan + Nakonde Keyword Lookup
+  // Driver GPS Auto-scan + Nakonde Keyword Lookup + WhatsApp-style Current Location Share
   const [gpsNotice, setGpsNotice] = useState<string>('Scanning Nakonde GPS...');
+  const [gpsAccuracyMeters, setGpsAccuracyMeters] = useState<number | null>(null);
+  const [latestPhoneFix, setLatestPhoneFix] = useState<PhoneLocationFix | null>(null);
+  const [showLocationSheet, setShowLocationSheet] = useState(false);
   const [keywordQuery, setKeywordQuery] = useState('');
   const [scanningGps, setScanningGps] = useState(false);
   const [voiceNavActive, setVoiceNavActive] = useState(false);
@@ -450,7 +467,7 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
     }
   };
 
-  // One-click / Auto Current Location (asks permission & works in Nakonde and neighboring towns)
+  // One-click / Auto Current Location (pulls fresh high-accuracy phone GPS like WhatsApp with indoor fallback)
   const scanDriverGps = useCallback(() => {
     if (!user || !driver || driver.status !== 'active') return;
     if (!('geolocation' in navigator)) {
@@ -459,21 +476,53 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
       return;
     }
     setScanningGps(true);
+    const applyPos = (pos: GeolocationPosition) => {
+      setScanningGps(false);
+      const fix = createPhoneLocationFix(pos.coords.latitude, pos.coords.longitude, {
+        accuracyMeters: pos.coords.accuracy,
+        heading: pos.coords.heading,
+        speedMps: pos.coords.speed,
+        timestamp: pos.timestamp || Date.now(),
+        source: 'gps',
+      });
+      setGpsAccuracyMeters(fix.accuracyMeters);
+      setLatestPhoneFix(fix);
+      const accSuffix = fix.accuracyMeters ? ` (±${fix.accuracyMeters}m)` : '';
+      void handleMoveDriverInNakonde(
+        { lat: fix.lat, lng: fix.lng },
+        `${fix.label}${accSuffix}`
+      );
+    };
     navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setScanningGps(false);
-        const lat = pos.coords.latitude;
-        const lng = pos.coords.longitude;
-        void handleMoveDriverInNakonde({ lat, lng });
-      },
+      applyPos,
       () => {
-        setScanningGps(false);
-        const nearest = findNearestNakondePlace({ lat: driver.lat, lng: driver.lng });
-        setGpsNotice(`Stand location: Near ${nearest.place.name}`);
+        // Fallback to network/cell phone location if indoor GPS times out
+        navigator.geolocation.getCurrentPosition(
+          applyPos,
+          () => {
+            setScanningGps(false);
+            const nearest = findNearestNakondePlace({ lat: driver.lat, lng: driver.lng });
+            setGpsNotice(`Stand location: Near ${nearest.place.name}`);
+          },
+          { enableHighAccuracy: false, timeout: 10000, maximumAge: 10000 }
+        );
       },
-      { enableHighAccuracy: true, timeout: 10000, maximumAge: 10000 }
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
     );
   }, [user, driver, handleMoveDriverInNakonde]);
+
+  const handleConfirmDriverWhatsAppLocation = useCallback(
+    (fix: PhoneLocationFix) => {
+      setGpsAccuracyMeters(fix.accuracyMeters);
+      setLatestPhoneFix(fix);
+      const accSuffix = fix.accuracyMeters ? ` (±${fix.accuracyMeters}m)` : '';
+      void handleMoveDriverInNakonde(
+        { lat: fix.lat, lng: fix.lng },
+        `${fix.label}${accSuffix}`
+      );
+    },
+    [handleMoveDriverInNakonde]
+  );
 
   // Continuous live Current Location watch while driver is approved & active
   useEffect(() => {
@@ -577,7 +626,13 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
     setPromoVerifyBusy(true);
     setPromoVerifyMsg(null);
     try {
-      const snap = await getDoc(doc(db, 'promo_codes_public', clean));
+      let snap = await getDoc(doc(db, 'promo_codes_public', clean));
+      if (!snap.exists() && !clean.endsWith('BX')) {
+        const bxCode = formatPromoCodeWithBX(clean);
+        if (bxCode) {
+          snap = await getDoc(doc(db, 'promo_codes_public', bxCode));
+        }
+      }
       if (!snap.exists()) {
         setVerifiedReferralPromo(null);
         setPromoVerifyMsg({ type: 'err', text: `Promo code "${clean}" was not found.` });
@@ -586,9 +641,10 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
       const data = snap.data() as PromoCodePublic;
       if (data.status !== 'active') {
         setVerifiedReferralPromo(null);
-        setPromoVerifyMsg({ type: 'err', text: `Promo code "${clean}" is currently paused.` });
+        setPromoVerifyMsg({ type: 'err', text: `Promo code "${data.code}" is currently paused.` });
         return null;
       }
+      setReferralPromoInput(data.code);
       setVerifiedReferralPromo(data);
       setPromoVerifyMsg({
         type: 'ok',
@@ -845,9 +901,13 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
       }
 
       const newSubRef = doc(collection(db, 'subscriptions'));
+      const alertRef = doc(collection(db, 'admin_alerts'));
       const batch = writeBatch(db);
-
-      batch.set(newSubRef, {
+      const safeEmail =
+        user.email && user.email.trim().length >= 3
+          ? user.email.trim().slice(0, 160)
+          : 'driver@bexpress.zm';
+      const subBase = {
         driverId: user.uid,
         driverName: driver.name,
         driverPhone: driver.phone,
@@ -857,7 +917,7 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
         amountZmw: promoCalc.finalPriceZmw,
         startDate: 0,
         endDate: 0,
-        status: 'pending',
+        status: 'pending' as const,
         receiptCode: '',
         receiptImage: '',
         momoReference: 'SUBSCRIPTION REQUEST',
@@ -868,6 +928,10 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
             }
           : {}),
         approvedByAdmin: '',
+      };
+
+      batch.set(newSubRef, {
+        ...subBase,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -884,13 +948,41 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
         isOnline: false,
         updatedAt: serverTimestamp(),
       });
+
+      batch.set(alertRef, {
+        uid: user.uid,
+        email: safeEmail,
+        name: driver.name.slice(0, 100),
+        photoUrl: (user.photoURL || '').slice(0, 500),
+        reason: `New ${selectedPlan === 'monthly' ? 'Monthly (30d)' : 'Weekly (7d)'} subscription request (K${promoCalc.finalPriceZmw}) — ${driver.name} (${driver.carPlate})`.slice(
+          0,
+          160
+        ),
+        alertType: 'subscription_approval',
+        read: false,
+        createdAt: serverTimestamp(),
+      });
+
+      // Instant 0ms handoff to Admin Notification Alarm
+      onSubscriptionRequested?.({
+        id: newSubRef.id,
+        ...subBase,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+
       await batch.commit();
 
       setPaymentStatusMsg(
-        `Subscription request sent for ${selectedPlan === 'monthly' ? 'Monthly (30 Days)' : 'Weekly (7 Days)'}. Once Admin clicks Activate, your account activates automatically and your day countdown starts immediately.`
+        `Subscription command sent instantly to Admin & the Notification Alarm (${selectedPlan === 'monthly' ? 'Monthly 30 Days' : 'Weekly 7 Days'}). Once Admin approves, your account activates automatically and you will receive your confirmation message here.`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'subscriptions');
+      console.error('Failed to submit subscription request:', err);
+      setSubError(
+        err instanceof Error
+          ? `Could not send subscription request: ${err.message}. Please try again.`
+          : 'Could not send subscription request. Please try again.'
+      );
     } finally {
       setSubmittingPayment(false);
     }
@@ -1817,11 +1909,19 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
               )}
             </div>
           ) : (
-            <div className="bg-blue-50 border border-blue-200 rounded-xl px-3 py-1.5 text-xs text-blue-950 flex items-center justify-between gap-2">
-              <span className="font-bold text-blue-800">{currentPlanLabel} Active</span>
-              <span className="font-mono font-bold tabular-nums text-emerald-700">
-                {formatSubscriptionCountdown(driver.subscriptionEndDate, nowMs)}
-              </span>
+            <div className="bg-emerald-50 border-2 border-emerald-400 rounded-xl px-3 py-2 text-xs text-emerald-950 space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-extrabold text-emerald-800">
+                  {currentPlanLabel} Activated
+                </span>
+                <span className="font-mono font-extrabold tabular-nums text-emerald-700">
+                  {formatSubscriptionCountdown(driver.subscriptionEndDate, nowMs)}
+                </span>
+              </div>
+              <div className="text-[11px] font-bold text-emerald-900">
+                {subscriptions.find((s) => s.status === 'active')?.approvalMessage ||
+                  'Congratulations for the subscription! Your B-Express driver account is now activated and ready to go online.'}
+              </div>
             </div>
           )}
 
@@ -2100,14 +2200,24 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
                               : 'Online · Parked & Free for Nearest Rides'}
                         </h3>
                       </div>
-                      <button
-                        type="button"
-                        onClick={scanDriverGps}
-                        className="px-2.5 py-1 bg-white border border-blue-200 hover:bg-blue-50 rounded-lg text-[11px] font-bold text-blue-700 flex items-center gap-1"
-                      >
-                        <RealIcon name="mapPin" alt="Scan GPS" className="w-4 h-4" />
-                        {scanningGps ? 'Scanning...' : 'Scan GPS'}
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setShowLocationSheet(true)}
+                          className="px-2.5 py-1 bg-[#25D366] hover:bg-[#1ebe5d] text-white rounded-lg text-[11px] font-extrabold flex items-center gap-1"
+                        >
+                          <Share2 className="w-3.5 h-3.5" />
+                          Share Location
+                        </button>
+                        <button
+                          type="button"
+                          onClick={scanDriverGps}
+                          className="px-2.5 py-1 bg-white border border-blue-200 hover:bg-blue-50 rounded-lg text-[11px] font-bold text-blue-700 flex items-center gap-1"
+                        >
+                          <RealIcon name="mapPin" alt="Scan GPS" className="w-4 h-4" />
+                          {scanningGps ? 'Scanning...' : 'Scan GPS'}
+                        </button>
+                      </div>
                     </div>
 
                     {driver.isOnline && subActive && driver.isMoving && (
@@ -2239,18 +2349,22 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
                 </div>
 
                 {subActive ? (
-                  <div className="space-y-1 bg-white border border-emerald-200 rounded-xl p-3">
-                    <div className="flex items-center gap-2 text-emerald-700 font-extrabold text-xs">
+                  <div className="space-y-1.5 bg-emerald-50 border-2 border-emerald-400 rounded-xl p-3">
+                    <div className="flex items-center gap-2 text-emerald-800 font-extrabold text-xs">
                       <RealIcon name="shield" alt="Active" className="w-5 h-5" />
                       ACTIVE {currentPlanLabel.toUpperCase()}
                     </div>
-                    <p className="text-xs text-slate-600">
+                    <p className="text-xs font-extrabold text-emerald-900">
+                      {subscriptions.find((s) => s.status === 'active')?.approvalMessage ||
+                        'Congratulations for the subscription! Your B-Express driver account is now activated and ready to go online.'}
+                    </p>
+                    <p className="text-xs text-slate-700">
                       Countdown:{' '}
                       <span className="font-mono font-bold text-blue-950 tabular-nums">
                         {formatSubscriptionCountdown(driver.subscriptionEndDate, nowMs)}
                       </span>
                     </p>
-                    <p className="text-[11px] text-slate-500">
+                    <p className="text-[11px] text-slate-600">
                       Auto-deactivates on {new Date(driver.subscriptionEndDate).toLocaleString()}.
                     </p>
                   </div>
@@ -2463,9 +2577,10 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
         <div className="relative h-[62vh] min-h-[460px] w-full">
           <NakondeMap
             userLocation={{ lat: driver.lat, lng: driver.lng }}
+            gpsAccuracyMeters={gpsAccuracyMeters}
             gpsStatus={scanningGps ? 'scanning' : 'active'}
             followPhoneGps={voiceNavActive || Boolean(isTripStarted)}
-            onRequestPhoneGps={scanDriverGps}
+            onRequestPhoneGps={() => setShowLocationSheet(true)}
             pickup={
               activeTrip
                 ? { name: activeTrip.pickupName, lat: activeTrip.pickupLat, lng: activeTrip.pickupLng }
@@ -2524,6 +2639,17 @@ export function DriverView({ user, pricing, appConfig, onRequireAuth }: DriverVi
         </div>
       </div>
     </div>
+
+    {/* WhatsApp-Style Share Current Location Sheet for Drivers */}
+    <WhatsAppLocationSheet
+      open={showLocationSheet}
+      onClose={() => setShowLocationSheet(false)}
+      title="Share Driver Current Location"
+      confirmButtonLabel="Update My Live Stand Location"
+      shareContextNote={`📍 B-Express Driver ${driver.name} (${formatVehicleTypeLabel(driver.vehicleType)} · ${driver.carPlate}) — Current Location`}
+      initialFix={latestPhoneFix}
+      onConfirmLocation={handleConfirmDriverWhatsAppLocation}
+    />
   </div>
   );
 }

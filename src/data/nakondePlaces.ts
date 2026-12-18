@@ -274,6 +274,17 @@ export function sanitizePromoCode(raw: string): string {
     .slice(0, 24);
 }
 
+/**
+ * Ensures every newly created promo code ends with "BX".
+ * Automatically appends "BX" if the user forgets to add it.
+ */
+export function formatPromoCodeWithBX(raw: string): string {
+  const clean = sanitizePromoCode(raw);
+  if (!clean) return '';
+  if (clean.endsWith('BX')) return clean.slice(0, 24);
+  return `${clean.slice(0, 22)}BX`;
+}
+
 export function sanitizeReceiptCode(raw: string): string {
   return raw
     .trim()

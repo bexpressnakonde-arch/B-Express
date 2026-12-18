@@ -140,7 +140,7 @@ export interface DriverPublic {
 export interface AdminUser {
   email: string;
   addedBy: string;
-  role: 'super_admin' | 'admin' | 'sub_admin';
+  role: 'super_admin' | 'admin';
   name?: string;
   createdAt?: unknown;
 }
@@ -152,7 +152,7 @@ export interface AdminAlert {
   name: string;
   photoUrl: string;
   reason: string;
-  alertType?: 'unauthorized_attempt' | 'admin_request' | 'promo_approval';
+  alertType?: 'unauthorized_attempt' | 'admin_request' | 'promo_approval' | 'subscription_approval';
   read: boolean;
   createdAt?: unknown;
 }
@@ -182,6 +182,7 @@ export interface PromoCodeRecord {
   activatedAt?: number;
   lastIncomeAt?: number;
   deactivationReason?: string;
+  approvalMessage?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -274,6 +275,7 @@ export interface SubscriptionRecord {
   promoCode?: string;
   promoDiscountZmw?: number;
   approvedByAdmin: string;
+  approvalMessage?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

@@ -19,6 +19,7 @@ import {
   Clock,
   Crosshair,
   Navigation,
+  Share2,
   Volume2,
   X,
 } from 'lucide-react';
@@ -37,6 +38,7 @@ import {
   haversineKm,
   isPeakHourActive,
   isSubscriptionCurrentlyActive,
+  formatPromoCodeWithBX,
   sanitizePromoCode,
 } from '../data/nakondePlaces';
 import { OperationType, db, handleFirestoreError } from '../firebase';
@@ -55,6 +57,11 @@ import type {
 import { NakondeMap, type MapPickedPlace } from './NakondeMap';
 import { NakondeSearchBox, type SelectedLocation } from './NakondeSearchBox';
 import { NavigationDirectionsCard } from './NavigationDirectionsCard';
+import { WhatsAppLocationSheet } from './WhatsAppLocationSheet';
+import {
+  type PhoneLocationFix,
+  startWhatsAppStylePhoneGps,
+} from '../utils/phoneLocation';
 import {
   speakNavigationEnd,
   speakPickupStarted,
@@ -89,6 +96,9 @@ export function CustomerView({
 }: CustomerViewProps) {
   // Current Location & Live Tracking State (strictly optional until user allows or adds manually)
   const [userLocation, setUserLocation] = useState<LatLngLiteral | null>(null);
+  const [gpsAccuracyMeters, setGpsAccuracyMeters] = useState<number | null>(null);
+  const [latestPhoneFix, setLatestPhoneFix] = useState<PhoneLocationFix | null>(null);
+  const [showLocationSheet, setShowLocationSheet] = useState(false);
   const [gpsStatus, setGpsStatus] = useState<'scanning' | 'active' | 'outside_nakonde' | 'off'>('off');
   const [showPermissionPrompt, setShowPermissionPrompt] = useState(true);
   const [customerPhone, setCustomerPhone] = useState('');
@@ -96,7 +106,7 @@ export function CustomerView({
   const [customerNavStartSignal, setCustomerNavStartSignal] = useState(0);
   const [customerNavEndSignal, setCustomerNavEndSignal] = useState(0);
   const [arrivalCongratulation, setArrivalCongratulation] = useState<string | null>(null);
-  const gpsWatchIdRef = useRef<number | null>(null);
+  const stopGpsWatchRef = useRef<(() => void) | null>(null);
   const prevRideStatusRef = useRef<string | null>(null);
   const pickupInputRef = useRef<HTMLInputElement | null>(null);
   const dropoffInputRef = useRef<HTMLInputElement | null>(null);
@@ -209,7 +219,7 @@ export function CustomerView({
     return () => window.clearTimeout(t);
   }, [boundaryNotice]);
 
-  // Ask permission (authority) & track real Current Location anywhere (Nakonde & neighboring towns)
+  // Ask permission (authority) & track real Current Location from phone GPS (WhatsApp-style fresh fix + accuracy)
   const runGpsScan = useCallback((isUserClick = false) => {
     if (isUserClick) {
       unlockVoiceNavigationAudio();
@@ -218,58 +228,83 @@ export function CustomerView({
       setGpsStatus('off');
       return;
     }
-    if (gpsWatchIdRef.current !== null) {
-      navigator.geolocation.clearWatch(gpsWatchIdRef.current);
-      gpsWatchIdRef.current = null;
+    if (stopGpsWatchRef.current) {
+      stopGpsWatchRef.current();
+      stopGpsWatchRef.current = null;
     }
     setGpsStatus('scanning');
     setShowPermissionPrompt(false);
 
     let initialPickupSet = false;
-    gpsWatchIdRef.current = navigator.geolocation.watchPosition(
-      (pos) => {
-        const lat = pos.coords.latitude;
-        const lng = pos.coords.longitude;
-        const coords = { lat, lng };
+    stopGpsWatchRef.current = startWhatsAppStylePhoneGps({
+      onFix: (fix) => {
+        const coords = { lat: fix.lat, lng: fix.lng };
         setUserLocation(coords);
+        setGpsAccuracyMeters(fix.accuracyMeters);
+        setLatestPhoneFix(fix);
         setGpsStatus('active');
 
         if (!initialPickupSet || isUserClick) {
           initialPickupSet = true;
-          const nearest = findNearestNakondePlace(coords);
-          const locationLabel =
-            nearest.distanceKm <= 8
-              ? `Current Location · Near ${nearest.place.name}`
-              : `Current Location (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
           setPickup((prev) =>
-            prev && !isUserClick && !prev.name.startsWith('Current Location') && !prev.name.startsWith('Your Location')
+            prev &&
+            !isUserClick &&
+            !prev.name.startsWith('Current Location') &&
+            !prev.name.startsWith('WhatsApp Location') &&
+            !prev.name.startsWith('Your Location')
               ? prev
               : {
-                  name: locationLabel,
-                  lat: coords.lat,
-                  lng: coords.lng,
-                  zone: nearest.place.zone,
+                  name: fix.label,
+                  lat: fix.lat,
+                  lng: fix.lng,
+                  zone: fix.zone,
                 }
           );
           setMapClickTarget('dropoff');
         }
       },
-      (err) => {
-        if (!isUserClick && err.code === err.PERMISSION_DENIED) {
+      onError: (_msg, code) => {
+        if (!isUserClick && code === 1) {
           setShowPermissionPrompt(false);
         }
         setGpsStatus('off');
       },
-      { enableHighAccuracy: true, timeout: 12000, maximumAge: 5000 }
+    });
+  }, []);
+
+  const handleOpenWhatsAppLocationSheet = useCallback(() => {
+    unlockVoiceNavigationAudio();
+    setShowPermissionPrompt(false);
+    setShowLocationSheet(true);
+  }, []);
+
+  const handleConfirmWhatsAppLocation = useCallback((fix: PhoneLocationFix) => {
+    const coords = { lat: fix.lat, lng: fix.lng };
+    setUserLocation(coords);
+    setGpsAccuracyMeters(fix.accuracyMeters);
+    setLatestPhoneFix(fix);
+    setGpsStatus('active');
+    setShowPermissionPrompt(false);
+    setPickup({
+      name: fix.label,
+      lat: fix.lat,
+      lng: fix.lng,
+      zone: fix.zone,
+    });
+    setMapClickTarget('dropoff');
+    setBoundaryNotice(
+      fix.accuracyMeters
+        ? `Current Location pinned (±${fix.accuracyMeters}m): ${fix.label}`
+        : `Location pinned: ${fix.label}`
     );
   }, []);
 
   // Clean up any active geolocation watch on unmount (never auto-pins without user consent)
   useEffect(() => {
     return () => {
-      if (gpsWatchIdRef.current !== null && 'geolocation' in navigator) {
-        navigator.geolocation.clearWatch(gpsWatchIdRef.current);
-        gpsWatchIdRef.current = null;
+      if (stopGpsWatchRef.current) {
+        stopGpsWatchRef.current();
+        stopGpsWatchRef.current = null;
       }
     };
   }, []);
@@ -307,7 +342,7 @@ export function CustomerView({
       where('status', '==', 'active'),
       where('isOnline', '==', true),
       where('subscriptionStatus', '==', 'active'),
-      limit(30)
+      limit(100)
     );
     const unsub = onSnapshot(
       q,
@@ -569,7 +604,13 @@ export function CustomerView({
     setPromoChecking(true);
     setPromoFeedback(null);
     try {
-      const snap = await getDoc(doc(db, 'promo_codes_public', cleanCode));
+      let snap = await getDoc(doc(db, 'promo_codes_public', cleanCode));
+      if (!snap.exists() && !cleanCode.endsWith('BX')) {
+        const bxCode = formatPromoCodeWithBX(cleanCode);
+        if (bxCode) {
+          snap = await getDoc(doc(db, 'promo_codes_public', bxCode));
+        }
+      }
       if (!snap.exists()) {
         setAppliedPromo(null);
         setPromoFeedback({ type: 'err', text: `Promo code "${cleanCode}" was not found.` });
@@ -578,9 +619,10 @@ export function CustomerView({
       const data = snap.data() as PromoCodePublic;
       if (data.status !== 'active') {
         setAppliedPromo(null);
-        setPromoFeedback({ type: 'err', text: `Promo code "${cleanCode}" is currently paused.` });
+        setPromoFeedback({ type: 'err', text: `Promo code "${data.code}" is currently paused.` });
         return;
       }
+      setPromoInput(data.code);
       setAppliedPromo(data);
       const effectivePct = isFirstTimePromoRider
         ? Math.max(10, data.discountPercent || 10)
@@ -970,11 +1012,11 @@ export function CustomerView({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <button
                   type="button"
-                  onClick={() => runGpsScan(true)}
-                  className="w-full min-h-[44px] bg-white hover:bg-blue-50 text-blue-900 font-extrabold text-xs sm:text-sm rounded-xl transition-colors flex items-center justify-center gap-1.5 px-3"
+                  onClick={handleOpenWhatsAppLocationSheet}
+                  className="w-full min-h-[44px] bg-white hover:bg-emerald-50 text-emerald-900 font-extrabold text-xs sm:text-sm rounded-xl transition-colors flex items-center justify-center gap-1.5 px-3"
                 >
-                  <Crosshair className="w-4 h-4 text-blue-700 shrink-0" />
-                  <span>Allow &amp; Pin Current Location</span>
+                  <Share2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                  <span>Share Current Location (Phone GPS)</span>
                 </button>
                 <button
                   type="button"
@@ -1221,18 +1263,28 @@ export function CustomerView({
                     </div>
                   </div>
 
-                  {/* Call Driver Button (No mode of payment shown while ride is active) */}
-                  <a
-                    href={`tel:${activeRide.driverPhone}`}
-                    className={`w-full min-h-[46px] font-bold text-xs rounded-xl flex items-center justify-center gap-2 transition-colors ${
-                      isTripStarted
-                        ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                        : 'bg-blue-700 hover:bg-blue-800 text-white'
-                    }`}
-                  >
-                    <RealIcon name="phone" alt="Call Driver" className="w-5 h-5" />
-                    Call Driver ({activeRide.driverPhone})
-                  </a>
+                  {/* Call Driver & Share Current Location on WhatsApp Buttons */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <a
+                      href={`tel:${activeRide.driverPhone}`}
+                      className={`w-full min-h-[46px] font-bold text-xs rounded-xl flex items-center justify-center gap-2 transition-colors ${
+                        isTripStarted
+                          ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                          : 'bg-blue-700 hover:bg-blue-800 text-white'
+                      }`}
+                    >
+                      <RealIcon name="phone" alt="Call Driver" className="w-5 h-5" />
+                      Call Driver ({activeRide.driverPhone})
+                    </a>
+                    <button
+                      type="button"
+                      onClick={handleOpenWhatsAppLocationSheet}
+                      className="w-full min-h-[46px] bg-[#25D366] hover:bg-[#1ebe5d] text-white font-extrabold text-xs rounded-xl flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <Share2 className="w-4 h-4 shrink-0" />
+                      Share Current Location (WhatsApp)
+                    </button>
+                  </div>
 
                   {/* Blue -> Green Google Voice Navigation Status Banner inside sheet */}
                   <NavigationDirectionsCard
@@ -1405,20 +1457,20 @@ export function CustomerView({
                 </div>
                 <button
                   type="button"
-                  onClick={() => runGpsScan(true)}
-                  title="Use your Current Location"
+                  onClick={handleOpenWhatsAppLocationSheet}
+                  title="Pull real phone GPS & share current location like WhatsApp"
                   className={`min-h-[40px] px-3 border rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                     gpsStatus === 'active'
                       ? 'bg-emerald-600 hover:bg-emerald-700 border-emerald-600 text-white'
-                      : 'bg-blue-50 hover:bg-blue-100 border-blue-200 text-blue-800'
+                      : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-300 text-emerald-900'
                   }`}
                 >
-                  <Crosshair className="w-4 h-4 shrink-0" />
+                  <Share2 className="w-4 h-4 shrink-0" />
                   {gpsStatus === 'scanning'
-                    ? 'Locating...'
+                    ? 'Locating Phone...'
                     : gpsStatus === 'active'
-                      ? 'Current Location On'
-                      : 'Current Location'}
+                      ? `Share Current Location${gpsAccuracyMeters ? ` (±${gpsAccuracyMeters}m)` : ''}`
+                      : 'Share Current Location'}
                 </button>
               </div>
 
@@ -1485,7 +1537,7 @@ export function CustomerView({
                   value={pickup}
                   accent="pickup"
                   showLocalKeywordHints={false}
-                  onUseCurrentLocation={() => runGpsScan(true)}
+                  onUseCurrentLocation={handleOpenWhatsAppLocationSheet}
                   currentLocationLoading={gpsStatus === 'scanning'}
                   onSelect={(loc) => {
                     setShowPermissionPrompt(false);
@@ -2226,8 +2278,24 @@ export function CustomerView({
         {/* Google Map Positioned BELOW the App Axis */}
         <div className="bg-white border border-blue-200 rounded-3xl overflow-hidden shadow-sm">
           <div className="px-4 sm:px-5 py-3 border-b border-blue-100 flex flex-wrap items-center justify-between gap-2">
-            <div className="text-xs font-extrabold text-blue-950">
-              Nakonde Live Google Map & Navigation
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="text-xs font-extrabold text-blue-950">
+                Nakonde Live Map &amp; Online Vehicles
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-extrabold">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-900">
+                  <RealIcon name="moto" alt="Motorbikes" tile={false} className="w-3.5 h-3.5 rounded-full" />
+                  <span>{onlineDrivers.filter((d) => d.vehicleType === 'motorcycle').length}</span>
+                </span>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 border border-blue-200 text-blue-900">
+                  <RealIcon name="car" alt="Taxi Cars" tile={false} className="w-3.5 h-3.5 rounded-full" />
+                  <span>{onlineDrivers.filter((d) => d.vehicleType === 'car').length}</span>
+                </span>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-900">
+                  <RealIcon name="truck" alt="Ride Trucks" tile={false} className="w-3.5 h-3.5 rounded-full" />
+                  <span>{onlineDrivers.filter((d) => d.vehicleType === 'truck').length}</span>
+                </span>
+              </div>
             </div>
             {!activeRide && (
               <div className="flex items-center gap-1 bg-blue-50 border border-blue-100 rounded-xl p-1">
@@ -2261,15 +2329,16 @@ export function CustomerView({
             <NakondeMap
               userLocation={userLocation}
               currentLocationLabel={pickup?.name || 'Current Location'}
+              gpsAccuracyMeters={gpsAccuracyMeters}
               gpsStatus={gpsStatus}
               followPhoneGps={voiceNavActive || Boolean(isTripStarted)}
-              onRequestPhoneGps={() => runGpsScan(true)}
+              onRequestPhoneGps={handleOpenWhatsAppLocationSheet}
               pickup={pickup}
               dropoff={dropoff}
               routeOrigin={mapRouteOrigin}
               routeDestination={mapRouteDestination}
               isTripStarted={Boolean(isTripStarted) || voiceNavActive}
-              onlineDrivers={freeStationaryDrivers}
+              onlineDrivers={onlineDrivers}
               assignedDriver={assignedDriverLive}
               focusTarget={
                 isTripStarted && assignedDriverLive
@@ -2353,6 +2422,21 @@ export function CustomerView({
           </div>
         </div>
       </div>
+
+      {/* WhatsApp-Style Share Current Location Sheet (Phone GPS + Direct WhatsApp Pin Share) */}
+      <WhatsAppLocationSheet
+        open={showLocationSheet}
+        onClose={() => setShowLocationSheet(false)}
+        title="Share Current Location"
+        confirmButtonLabel="Use Phone Location as Pickup"
+        shareContextNote={
+          activeRide
+            ? `📍 My B-Express Pickup Location (${activeRide.pickupName} → ${activeRide.dropoffName})`
+            : '📍 My Current Location (B-Express Nakonde)'
+        }
+        initialFix={latestPhoneFix}
+        onConfirmLocation={handleConfirmWhatsAppLocation}
+      />
     </div>
   );
 }

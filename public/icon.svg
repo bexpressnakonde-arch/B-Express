@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="B-Express Nakonde">
+  <defs>
+    <linearGradient id="bxBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e3a8a" />
+      <stop offset="100%" stop-color="#1d4ed8" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bxBg)" />
+  <circle cx="256" cy="256" r="196" fill="none" stroke="#93c5fd" stroke-width="14" stroke-opacity="0.35" />
+  <path d="M132 144h136c48 0 82 26 82 66 0 26-15 46-40 55 31 9 50 32 50 64 0 46-37 75-92 75H132V144zm128 102c22 0 36-11 36-28 0-17-14-27-36-27h-68v55h68zm8 110c25 0 40-11 40-31 0-19-15-31-40-31h-76v62h76z" fill="#ffffff" />
+  <path d="M326 144h56l-54 102 58 158h-58l-34-102-36 102h-50l60-156-50-104h56l26 62 26-62z" fill="#fbbf24" opacity="0.96" />
+</svg>

@@ -46,6 +46,7 @@ export interface MapPickedPlace {
 interface NakondeMapProps {
   userLocation: LatLngLiteral | null;
   currentLocationLabel?: string;
+  gpsAccuracyMeters?: number | null;
   gpsStatus?: 'scanning' | 'active' | 'outside_nakonde' | 'off';
   followPhoneGps?: boolean;
   onRequestPhoneGps?: () => void;
@@ -64,6 +65,7 @@ interface NakondeMapProps {
     lng: number;
   } | null;
   showAllLandmarks?: boolean;
+  showDriverNamesOnMap?: boolean;
   focusTarget?: LatLngLiteral | null;
   onMapClickSelect?: (coords: LatLngLiteral, pickedPlace?: MapPickedPlace) => void;
   onLandmarkSelect?: (place: NakondePlace) => void;
@@ -584,6 +586,7 @@ function getScaleBarMetrics(lat: number, zoom: number): { widthPx: number; label
 export function NakondeMap({
   userLocation,
   currentLocationLabel,
+  gpsAccuracyMeters = null,
   gpsStatus,
   followPhoneGps = false,
   onRequestPhoneGps,
@@ -595,6 +598,7 @@ export function NakondeMap({
   onlineDrivers,
   assignedDriver,
   showAllLandmarks = true,
+  showDriverNamesOnMap = false,
   focusTarget,
   onMapClickSelect,
   onLandmarkSelect,
@@ -1327,20 +1331,32 @@ export function NakondeMap({
         );
       })}
 
-      {/* Classic Blue Current Location Dot with Accuracy Halo */}
+      {/* Classic Blue Current Location Dot with Live Phone GPS Accuracy Halo */}
       {userLocation && (() => {
         const p = projectToPx(userLocation.lat, userLocation.lng);
+        const haloPx =
+          typeof gpsAccuracyMeters === 'number' && gpsAccuracyMeters > 0
+            ? Math.min(72, Math.max(32, Math.round(28 + gpsAccuracyMeters * 0.35)))
+            : 36;
         return (
           <div
             style={{ left: `${p.x}px`, top: `${p.y}px` }}
             className="absolute -translate-x-1/2 -translate-y-1/2 z-20 flex flex-col items-center pointer-events-none"
           >
-            <div className="mb-1 bg-blue-600 text-white border border-white text-[10px] font-bold px-2 py-0.5 rounded-md shadow-md whitespace-nowrap flex items-center gap-1 max-w-[180px]">
+            <div className="mb-1 bg-blue-600 text-white border border-white text-[10px] font-bold px-2 py-0.5 rounded-md shadow-md whitespace-nowrap flex items-center gap-1 max-w-[220px]">
               <Navigation className="w-2.5 h-2.5 fill-white shrink-0" />
-              <span className="truncate">{currentLocationLabel || 'Current Location'}</span>
+              <span className="truncate">
+                {currentLocationLabel || 'Current Location'}
+                {typeof gpsAccuracyMeters === 'number' && gpsAccuracyMeters > 0
+                  ? ` · ±${gpsAccuracyMeters}m`
+                  : ''}
+              </span>
             </div>
-            <div className="relative flex items-center justify-center w-9 h-9">
-              <span className="absolute inset-0 rounded-full bg-blue-500/25 border border-blue-500/40" />
+            <div
+              style={{ width: `${haloPx}px`, height: `${haloPx}px` }}
+              className="relative flex items-center justify-center"
+            >
+              <span className="absolute inset-0 rounded-full bg-blue-500/20 border border-blue-500/45" />
               <span className="relative w-4 h-4 rounded-full bg-[#4285F4] border-[2.5px] border-white shadow-md" />
             </div>
           </div>
@@ -1395,34 +1411,137 @@ export function NakondeMap({
         );
       })()}
 
-      {/* Online Subscribed Drivers (Motorbikes, Taxi Cars & Ride Trucks) */}
-      {onlineDrivers.map((drv) => {
-        const p = projectToPx(drv.lat, drv.lng);
-        const isMoto = drv.vehicleType === 'motorcycle';
-        const isTruck = drv.vehicleType === 'truck';
-        const label = formatVehicleTypeLabel(drv.vehicleType);
-        return (
-          <div
-            key={drv.uid}
-            style={{ left: `${p.x}px`, top: `${p.y}px` }}
-            title={`${drv.displayName} · ${label} (${drv.carPlate})`}
-            className="absolute -translate-x-1/2 -translate-y-1/2 z-20 pointer-events-none"
-          >
+      {/* Online Subscribed Drivers — Tiny Vehicle Icons with Live Online Count Per Place */}
+      {(() => {
+        // Group nearby online drivers (within ~34px on screen) so each place shows tiny icons + exact online counts
+        type DriverPlaceCluster = {
+          x: number;
+          y: number;
+          motos: DriverPublic[];
+          cars: DriverPublic[];
+          trucks: DriverPublic[];
+          all: DriverPublic[];
+        };
+        const clusters: DriverPlaceCluster[] = [];
+        const CLUSTER_RADIUS_PX = 34;
+
+        for (const drv of onlineDrivers) {
+          if (!Number.isFinite(drv.lat) || !Number.isFinite(drv.lng)) continue;
+          const p = projectToPx(drv.lat, drv.lng);
+          let target = clusters.find(
+            (c) => Math.hypot(c.x - p.x, c.y - p.y) <= CLUSTER_RADIUS_PX
+          );
+          if (!target) {
+            target = { x: p.x, y: p.y, motos: [], cars: [], trucks: [], all: [] };
+            clusters.push(target);
+          } else {
+            const n = target.all.length;
+            target.x = (target.x * n + p.x) / (n + 1);
+            target.y = (target.y * n + p.y) / (n + 1);
+          }
+          target.all.push(drv);
+          if (drv.vehicleType === 'motorcycle') target.motos.push(drv);
+          else if (drv.vehicleType === 'truck') target.trucks.push(drv);
+          else target.cars.push(drv);
+        }
+
+        return clusters.map((cluster, idx) => {
+          const groups: Array<{
+            key: string;
+            icon: 'moto' | 'car' | 'truck';
+            count: number;
+            ringClass: string;
+            badgeClass: string;
+            label: string;
+          }> = [];
+
+          if (cluster.motos.length > 0) {
+            groups.push({
+              key: 'moto',
+              icon: 'moto',
+              count: cluster.motos.length,
+              ringClass: 'border-sky-600',
+              badgeClass: 'bg-sky-600 text-white',
+              label: `${cluster.motos.length} Motorbike${cluster.motos.length === 1 ? '' : 's'} online`,
+            });
+          }
+          if (cluster.cars.length > 0) {
+            groups.push({
+              key: 'car',
+              icon: 'car',
+              count: cluster.cars.length,
+              ringClass: 'border-blue-800',
+              badgeClass: 'bg-blue-800 text-white',
+              label: `${cluster.cars.length} Taxi Car${cluster.cars.length === 1 ? '' : 's'} online`,
+            });
+          }
+          if (cluster.trucks.length > 0) {
+            groups.push({
+              key: 'truck',
+              icon: 'truck',
+              count: cluster.trucks.length,
+              ringClass: 'border-amber-600',
+              badgeClass: 'bg-amber-600 text-white',
+              label: `${cluster.trucks.length} Ride Truck${cluster.trucks.length === 1 ? '' : 's'} online`,
+            });
+          }
+
+          const tooltipText = cluster.all
+            .map(
+              (d) =>
+                `${d.displayName} · ${formatVehicleTypeLabel(d.vehicleType)} (${d.carPlate})${
+                  d.isBusy ? ' · On Trip' : d.isMoving ? ' · Moving' : ' · Online'
+                }`
+            )
+            .join('\n');
+
+          const adminTag =
+            cluster.all.length === 1
+              ? `${cluster.all[0].displayName.split(' ')[0]} · ${cluster.all[0].carPlate}`
+              : `${cluster.all.length} drivers online`;
+
+          return (
             <div
-              className={`w-9 h-9 rounded-xl bg-white border-2 shadow-md flex items-center justify-center overflow-hidden p-0.5 ${
-                isTruck ? 'border-amber-600' : isMoto ? 'border-sky-600' : 'border-blue-800'
-              }`}
+              key={`drv-cluster-${idx}-${cluster.all[0]?.uid || idx}`}
+              style={{ left: `${cluster.x}px`, top: `${cluster.y}px` }}
+              title={tooltipText}
+              className="absolute -translate-x-1/2 -translate-y-1/2 z-20 flex flex-col items-center pointer-events-auto"
             >
-              <RealIcon
-                name={isTruck ? 'truck' : isMoto ? 'moto' : 'car'}
-                alt={label}
-                tile={false}
-                className="w-full h-full rounded-lg"
-              />
+              {showDriverNamesOnMap && (
+                <div className="mb-0.5 px-1.5 py-0.5 rounded bg-blue-950/90 text-white border border-white/80 text-[9px] font-extrabold shadow-sm whitespace-nowrap max-w-[140px] truncate">
+                  {adminTag}
+                </div>
+              )}
+              <div className="flex items-center gap-1 bg-white/95 backdrop-blur-xs border border-slate-200/90 rounded-full px-1 py-0.5 shadow-md">
+                {groups.map((g) => (
+                  <div
+                    key={g.key}
+                    title={g.label}
+                    className="relative flex items-center gap-0.5"
+                  >
+                    <div
+                      className={`w-6 h-6 rounded-full bg-white border-[1.5px] flex items-center justify-center overflow-hidden p-0.5 shadow-xs ${g.ringClass}`}
+                    >
+                      <RealIcon
+                        name={g.icon}
+                        alt={g.label}
+                        tile={false}
+                        className="w-full h-full rounded-full"
+                      />
+                    </div>
+                    <span
+                      className={`min-w-[16px] h-4 px-1 rounded-full text-[9px] font-mono font-extrabold leading-none flex items-center justify-center shadow-xs ${g.badgeClass}`}
+                    >
+                      {g.count}
+                    </span>
+                  </div>
+                ))}
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0 mr-0.5" />
+              </div>
             </div>
-          </div>
-        );
-      })}
+          );
+        });
+      })()}
 
       {/* Assigned Driver Live Marker */}
       {assignedDriver && (() => {

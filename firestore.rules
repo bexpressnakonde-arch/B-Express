@@ -41,18 +41,18 @@ service cloud.firestore {
     }
 
     function isMainAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'bexpressnakonde@gmail.com';
+      return isVerifiedUser() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'bexpressnakonde@gmail.com';
     }
 
     function isAdmin() {
-      return isMainAdmin();
-    }
-
-    function isSubAdmin() {
-      return isVerifiedUser() &&
+      return isMainAdmin() || (
+        isVerifiedUser() &&
         request.auth.token.email is string &&
         exists(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())) &&
-        get(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())).data.role == 'sub_admin';
+        get(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())).data.role == 'admin'
+      );
     }
 
     function isNakondeCoord(lat, lng) {
@@ -166,7 +166,7 @@ service cloud.firestore {
         data.keys().hasOnly(['email', 'addedBy', 'role', 'name', 'createdAt']) &&
         isValidEmailId(data.email) &&
         data.addedBy is string && data.addedBy.size() >= 1 && data.addedBy.size() <= 160 &&
-        data.role in ['super_admin', 'admin', 'sub_admin'] &&
+        data.role in ['super_admin', 'admin'] &&
         (!('name' in data.keys()) || (data.name is string && data.name.size() <= 100)) &&
         data.createdAt is timestamp;
     }
@@ -179,7 +179,7 @@ service cloud.firestore {
         data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
         data.photoUrl is string && data.photoUrl.size() <= 500 &&
         data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 160 &&
-        (!('alertType' in data.keys()) || data.alertType in ['unauthorized_attempt', 'admin_request', 'promo_approval']) &&
+        (!('alertType' in data.keys()) || data.alertType in ['unauthorized_attempt', 'admin_request', 'promo_approval', 'subscription_approval']) &&
         data.read is bool &&
         data.createdAt is timestamp;
     }
@@ -195,7 +195,7 @@ service cloud.firestore {
           'requesterUid', 'requesterName', 'requesterEmail', 'requesterPhone', 'momoNumber',
           'socialPlatform', 'socialHandle', 'socialLink', 'engagementSummary', 'followersCount', 'code',
           'discountPercent', 'commissionPerRideZmw', 'paidOutZmw', 'lastPayoutMethod', 'lastPayoutAmountZmw',
-          'status', 'reviewedByAdmin', 'activatedAt', 'lastIncomeAt', 'deactivationReason', 'createdAt', 'updatedAt'
+          'status', 'reviewedByAdmin', 'activatedAt', 'lastIncomeAt', 'deactivationReason', 'approvalMessage', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.requesterUid) &&
         data.requesterName is string && data.requesterName.size() >= 2 && data.requesterName.size() <= 100 &&
@@ -218,6 +218,7 @@ service cloud.firestore {
         (!('activatedAt' in data.keys()) || (data.activatedAt is number && data.activatedAt >= 0)) &&
         (!('lastIncomeAt' in data.keys()) || (data.lastIncomeAt is number && data.lastIncomeAt >= 0)) &&
         (!('deactivationReason' in data.keys()) || (data.deactivationReason is string && data.deactivationReason.size() <= 160)) &&
+        (!('approvalMessage' in data.keys()) || (data.approvalMessage is string && data.approvalMessage.size() <= 240)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -315,7 +316,7 @@ service cloud.firestore {
           'paymentMode', 'adminVerifiedPaymentMode', 'adminEmailSentTo',
           'amountZmw', 'startDate', 'endDate', 'status',
           'receiptCode', 'receiptImage', 'momoReference', 'promoCode', 'promoDiscountZmw',
-          'approvedByAdmin', 'createdAt', 'updatedAt'
+          'approvedByAdmin', 'approvalMessage', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.driverId) &&
         data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 100 &&
@@ -336,6 +337,7 @@ service cloud.firestore {
         (!('promoCode' in data.keys()) || (data.promoCode is string && data.promoCode.size() <= 24)) &&
         (!('promoDiscountZmw' in data.keys()) || (data.promoDiscountZmw is number && data.promoDiscountZmw >= 0 && data.promoDiscountZmw <= 1000)) &&
         data.approvedByAdmin is string && data.approvedByAdmin.size() <= 160 &&
+        (!('approvalMessage' in data.keys()) || (data.approvalMessage is string && data.approvalMessage.size() <= 240)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -569,8 +571,8 @@ service cloud.firestore {
     }
 
     match /drivers/{driverId} {
-      allow get: if isSignedIn() && (driverId == request.auth.uid || isAdmin() || isSubAdmin());
-      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin() || isSubAdmin());
+      allow get: if isSignedIn() && (driverId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
       allow create: if isVerifiedUser() && isValidId(driverId) && driverId == request.auth.uid &&
         isValidDriver(incoming()) &&
         incoming().uid == request.auth.uid &&
@@ -594,13 +596,6 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
-          // Action: Sub-Admin updates ONLY subscription activation / rejection / expiry fields
-          (isSubAdmin() &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'subscriptionPlan', 'subscriptionStatus',
-              'subscriptionStartDate', 'subscriptionEndDate',
-              'isOnline', 'isBusy', 'isMoving', 'speedKmh', 'updatedAt'
-            ])) ||
           (driverId == request.auth.uid && (
             // Action: Go Online/Offline, Update Nakonde GPS location & Stationary/Moving telemetry
             (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'lat', 'lng', 'heading', 'isMoving', 'speedKmh', 'updatedAt']) &&
@@ -661,19 +656,16 @@ service cloud.firestore {
       allow get: if isSignedIn() && (
         driverId == request.auth.uid ||
         isAdmin() ||
-        isSubAdmin() ||
         (resource.data.status == 'active' && resource.data.isOnline == true)
       );
       allow list: if isSignedIn() && (
         isAdmin() ||
-        isSubAdmin() ||
         (resource.data.status == 'active' && resource.data.isOnline == true && resource.data.subscriptionStatus == 'active')
       );
       allow create: if isVerifiedUser() && isValidId(driverId) &&
         isValidDriverPublic(incoming()) &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
-          (isSubAdmin() && incoming().uid == driverId) ||
           (driverId == request.auth.uid &&
             incoming().uid == request.auth.uid &&
             incoming().status == 'pending' &&
@@ -694,7 +686,6 @@ service cloud.firestore {
         incoming().uid == existing().uid &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
-          isSubAdmin() ||
           (driverId == request.auth.uid && (
             // Action: Go Online/Offline, Update GPS & Stationary/Moving telemetry
             (incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'lat', 'lng', 'heading', 'isMoving', 'speedKmh', 'updatedAt']) &&
@@ -757,7 +748,7 @@ service cloud.firestore {
         adminEmail != 'bexpressnakonde@gmail.com' &&
         isValidAdmin(incoming()) &&
         incoming().email == adminEmail &&
-        incoming().role == 'sub_admin' &&
+        incoming().role == 'admin' &&
         incoming().createdAt == request.time;
       allow delete: if isMainAdmin() &&
         isValidEmailId(adminEmail) &&
@@ -768,7 +759,7 @@ service cloud.firestore {
       allow get, list: if isAdmin();
       allow create: if isVerifiedUser() && isValidId(alertId) &&
         isValidAdminAlert(incoming()) &&
-        incoming().uid == request.auth.uid &&
+        (incoming().uid == request.auth.uid || isAdmin()) &&
         incoming().read == false &&
         incoming().createdAt == request.time;
       allow update: if isAdmin() && isValidId(alertId) &&
@@ -790,14 +781,30 @@ service cloud.firestore {
         incoming().updatedAt == request.time && (
           (incoming().requesterUid == request.auth.uid &&
             incoming().status == 'pending' &&
-            incoming().reviewedByAdmin == '') ||
+            incoming().reviewedByAdmin == '' &&
+            (!('approvalMessage' in incoming().keys()) || incoming().approvalMessage == '')) ||
           (isAdmin() && incoming().status in ['pending', 'active'])
         );
-      allow update: if isAdmin() && isValidId(promoId) &&
+      allow update: if isVerifiedUser() && isValidId(promoId) &&
         isValidPromoCode(incoming()) &&
         incoming().requesterUid == existing().requesterUid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time;
+        (!('createdAt' in existing().keys()) || incoming().createdAt == existing().createdAt) &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          // Action: Creator edits details and resends their single unapproved (non-rejected) promo code for approval
+          (existing().requesterUid == request.auth.uid &&
+            existing().status in ['pending', 'paused'] &&
+            incoming().status == 'pending' &&
+            incoming().reviewedByAdmin == '' &&
+            incoming().paidOutZmw == existing().paidOutZmw &&
+            incoming().discountPercent == existing().discountPercent &&
+            incoming().commissionPerRideZmw == existing().commissionPerRideZmw &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'requesterName', 'requesterEmail', 'requesterPhone', 'momoNumber',
+              'socialPlatform', 'socialHandle', 'socialLink', 'engagementSummary',
+              'followersCount', 'code', 'status', 'reviewedByAdmin', 'deactivationReason', 'updatedAt'
+            ]))
+        );
       allow delete: if isAdmin();
     }
 
@@ -885,8 +892,8 @@ service cloud.firestore {
     }
 
     match /subscriptions/{subscriptionId} {
-      allow get: if isSignedIn() && (resource.data.driverId == request.auth.uid || isAdmin() || isSubAdmin());
-      allow list: if isSignedIn() && (resource.data.driverId == request.auth.uid || isAdmin() || isSubAdmin());
+      allow get: if isSignedIn() && (resource.data.driverId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.driverId == request.auth.uid || isAdmin());
       allow create: if isVerifiedUser() && isValidId(subscriptionId) &&
         isValidSubscription(incoming()) &&
         incoming().createdAt == request.time &&
@@ -904,6 +911,7 @@ service cloud.firestore {
             incoming().startDate == 0 &&
             incoming().endDate == 0 &&
             incoming().approvedByAdmin == '' &&
+            (!('approvalMessage' in incoming().keys()) || incoming().approvalMessage == '') &&
             (!('receiptCode' in incoming().keys()) || incoming().receiptCode == ''))
         );
       allow update: if isVerifiedUser() && isValidId(subscriptionId) &&
@@ -912,14 +920,6 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
-          // Action: Sub-Admin approves/activates, rejects, or expires driver subscriptions ONLY
-          (isSubAdmin() &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'planType', 'amountZmw', 'startDate', 'endDate',
-              'receiptCode', 'approvedByAdmin', 'updatedAt'
-            ]) &&
-            incoming().status in ['active', 'rejected', 'expired'] &&
-            (!('approvedByAdmin' in incoming().diff(existing()).affectedKeys()) || incoming().approvedByAdmin == request.auth.token.email)) ||
           // Action: Redeem receipt code to activate subscription
           (existing().driverId == request.auth.uid &&
             existing().status == 'code_issued' &&

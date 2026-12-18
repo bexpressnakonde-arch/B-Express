@@ -20,6 +20,7 @@ import {
 } from 'firebase/firestore';
 import {
   Ban,
+  BellRing,
   Check,
   Clock,
   ExternalLink,
@@ -28,6 +29,7 @@ import {
   PauseCircle,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   ShieldCheck,
   Trash2,
@@ -49,18 +51,26 @@ import {
   calculateApproxPromoPayout,
   calculateNakondeFare,
   computeWeeklyDriverRankings,
+  formatPromoCodeWithBX,
   formatRideDurationLabel,
   formatSubscriptionCountdown,
   formatVehicleTypeLabel,
   getSubscriptionAmountZmw,
   getSubscriptionDurationMs,
-  isInsideNakondeBounds,
   isPeakHourActive,
   isSubscriptionCurrentlyActive,
   resolveSocialProfileUrl,
   sanitizePromoCode,
 } from '../data/nakondePlaces';
 import { OperationType, db, handleFirestoreError } from '../firebase';
+import { safeCopyText } from '../utils/embedCompat';
+import {
+  buildNormalizedPendingPromoPayload,
+  isActivePromo,
+  isRejectedPromo,
+  parsePromoAlertForRecovery,
+  shouldForwardPromoForApproval,
+} from '../utils/promoRecovery';
 import type {
   AdminAlert,
   AdminUser,
@@ -85,8 +95,10 @@ interface AdminViewProps {
   pricing: PricingSettings;
   appConfig: AppConfig;
   initialPendingPromos?: PromoCodeRecord[];
-  initialSection?: 'overview' | 'promos';
+  initialPendingSubs?: SubscriptionRecord[];
+  initialSection?: 'overview' | 'promos' | 'alerts' | 'subscriptions' | 'drivers';
   onPromoResolved?: (promoId: string) => void;
+  onSubscriptionResolved?: (subId: string) => void;
   onRequireAuth: () => void;
   onSignOut: () => void;
 }
@@ -119,8 +131,10 @@ export function AdminView({
   pricing,
   appConfig,
   initialPendingPromos = [],
+  initialPendingSubs = [],
   initialSection,
   onPromoResolved,
+  onSubscriptionResolved,
   onRequireAuth,
   onSignOut,
 }: AdminViewProps) {
@@ -130,16 +144,17 @@ export function AdminView({
       user.email.trim().toLowerCase() === MAIN_ADMIN_EMAIL.toLowerCase()
   );
   const [checkingAuth, setCheckingAuth] = useState(!isMainAdminSync && Boolean(user?.email));
-  const [adminRole, setAdminRole] = useState<'none' | 'sub_admin' | 'top_admin'>(
-    isMainAdminSync ? 'top_admin' : 'none'
+  const [adminRole, setAdminRole] = useState<'none' | 'helper_admin' | 'main_admin'>(
+    isMainAdminSync ? 'main_admin' : 'none'
   );
-  const isTopAdmin = adminRole === 'top_admin';
-  const isSubAdmin = adminRole === 'sub_admin';
-  const isAuthorized = isTopAdmin || isSubAdmin;
+  const isMainAdmin = adminRole === 'main_admin';
+  const isAuthorized = adminRole === 'main_admin' || adminRole === 'helper_admin';
   const [section, setSection] = useState<AdminSection>(
-    isMainAdminSync && (initialSection === 'promos' || initialPendingPromos.length > 0)
-      ? 'promos'
-      : 'overview'
+    initialSection
+      ? initialSection
+      : initialPendingPromos.length > 0 || initialPendingSubs.length > 0
+        ? 'alerts'
+        : 'overview'
   );
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -147,18 +162,20 @@ export function AdminView({
   const [customers, setCustomers] = useState<CustomerProfile[]>([]);
   const [drivers, setDrivers] = useState<DriverProfile[]>([]);
   const [rides, setRides] = useState<RideRecord[]>([]);
-  const [subscriptions, setSubscriptions] = useState<SubscriptionRecord[]>([]);
+  const [pendingSubscriptions, setPendingSubscriptions] =
+    useState<SubscriptionRecord[]>(initialPendingSubs);
+  const [recentSubscriptions, setRecentSubscriptions] = useState<SubscriptionRecord[]>([]);
   const [pendingPromoCodes, setPendingPromoCodes] = useState<PromoCodeRecord[]>(initialPendingPromos);
-  const [pendingPromoLimit, setPendingPromoLimit] = useState(500);
   const [recentPromoCodes, setRecentPromoCodes] = useState<PromoCodeRecord[]>([]);
   const [searchedPromoCodes, setSearchedPromoCodes] = useState<PromoCodeRecord[]>([]);
-  const [promoFetchLimit, setPromoFetchLimit] = useState(200);
+  const [promoFetchLimit, setPromoFetchLimit] = useState(1000);
   const [totalPromoCount, setTotalPromoCount] = useState<number | null>(null);
   const [driversLoaded, setDriversLoaded] = useState(false);
   const [ridesLoaded, setRidesLoaded] = useState(false);
   const [subsLoaded, setSubsLoaded] = useState(false);
   const [recentPromosLoaded, setRecentPromosLoaded] = useState(false);
   const autoDeactivatingPromoIdsRef = useRef<Set<string>>(new Set());
+  const autoPromoRecoveryRanRef = useRef(false);
   const [promoFilter, setPromoFilter] = useState<'all' | 'pending' | 'active' | 'paused' | 'rejected'>(
     initialSection === 'promos' || initialPendingPromos.length > 0 ? 'pending' : 'all'
   );
@@ -177,40 +194,82 @@ export function AdminView({
   );
   const [creatingQuickPromo, setCreatingQuickPromo] = useState(false);
   const [adminAlerts, setAdminAlerts] = useState<AdminAlert[]>([]);
-  const [subAdmins, setSubAdmins] = useState<AdminUser[]>([]);
+  const [helperAdmins, setHelperAdmins] = useState<AdminUser[]>([]);
   const [homepageAdverts, setHomepageAdverts] = useState<HomepageAdvert[]>([]);
 
-  // Combine always-on pending promos from App with live AdminView pending listener for 0ms visibility
-  const allPendingPromos = useMemo(() => {
-    const map = new Map<string, PromoCodeRecord>();
-    for (const p of initialPendingPromos) {
-      if (p.status === 'pending') map.set(p.id, p);
+  // Combine always-on pending subscriptions from App with live AdminView pending listener for 0ms visibility
+  const allPendingSubs = useMemo(() => {
+    const map = new Map<string, SubscriptionRecord>();
+    for (const s of initialPendingSubs) {
+      if (s.status === 'pending' || s.status === 'code_issued') map.set(s.id, s);
     }
-    for (const p of pendingPromoCodes) {
-      if (p.status === 'pending') map.set(p.id, p);
+    for (const s of pendingSubscriptions) {
+      if (s.status === 'pending' || s.status === 'code_issued') map.set(s.id, s);
     }
     return Array.from(map.values()).sort(
       (a, b) =>
         getTimestampMs(b.createdAt, Number.MAX_SAFE_INTEGER) -
         getTimestampMs(a.createdAt, Number.MAX_SAFE_INTEGER)
     );
-  }, [initialPendingPromos, pendingPromoCodes]);
+  }, [initialPendingSubs, pendingSubscriptions]);
 
-  // Merge pending approvals (instant real-time), paginated recent promos, and direct search hits — pending always pinned on top
+  // Merge instant pending subscriptions (pinned on top) with recent subscription history
+  const subscriptions = useMemo(() => {
+    const map = new Map<string, SubscriptionRecord>();
+    for (const s of recentSubscriptions) map.set(s.id, s);
+    for (const s of allPendingSubs) {
+      const existing = map.get(s.id);
+      if (!existing || existing.status === 'pending' || existing.status === 'code_issued') {
+        map.set(s.id, s);
+      }
+    }
+    const merged = Array.from(map.values());
+    merged.sort((a, b) => {
+      const aPending = a.status === 'pending' || a.status === 'code_issued' ? 0 : 1;
+      const bPending = b.status === 'pending' || b.status === 'code_issued' ? 0 : 1;
+      if (aPending !== bPending) return aPending - bPending;
+      return (
+        getTimestampMs(b.createdAt, Number.MAX_SAFE_INTEGER) -
+        getTimestampMs(a.createdAt, Number.MAX_SAFE_INTEGER)
+      );
+    });
+    return merged;
+  }, [allPendingSubs, recentSubscriptions]);
+
+  // Combine always-on pending promos from App with live AdminView unapproved promos (excluding rejected) for 0ms visibility
+  const allPendingPromos = useMemo(() => {
+    const map = new Map<string, PromoCodeRecord>();
+    for (const p of initialPendingPromos) {
+      if (shouldForwardPromoForApproval(p, true)) map.set(p.id, p);
+    }
+    for (const p of pendingPromoCodes) {
+      if (shouldForwardPromoForApproval(p, true)) map.set(p.id, p);
+    }
+    for (const p of recentPromoCodes) {
+      if (shouldForwardPromoForApproval(p, true)) map.set(p.id, p);
+    }
+    return Array.from(map.values()).sort(
+      (a, b) =>
+        getTimestampMs(b.createdAt, Number.MAX_SAFE_INTEGER) -
+        getTimestampMs(a.createdAt, Number.MAX_SAFE_INTEGER)
+    );
+  }, [initialPendingPromos, pendingPromoCodes, recentPromoCodes]);
+
+  // Merge pending approvals (instant real-time), all promo codes, and direct search hits — pending always pinned on top
   const promoCodes = useMemo(() => {
     const map = new Map<string, PromoCodeRecord>();
     for (const p of searchedPromoCodes) map.set(p.id, p);
     for (const p of recentPromoCodes) map.set(p.id, p);
     for (const p of allPendingPromos) {
       const existing = map.get(p.id);
-      if (!existing || existing.status === 'pending') {
+      if (!existing || shouldForwardPromoForApproval(existing, true)) {
         map.set(p.id, p);
       }
     }
     const merged = Array.from(map.values());
     merged.sort((a, b) => {
-      const aPending = a.status === 'pending' ? 0 : 1;
-      const bPending = b.status === 'pending' ? 0 : 1;
+      const aPending = shouldForwardPromoForApproval(a, true) ? 0 : 1;
+      const bPending = shouldForwardPromoForApproval(b, true) ? 0 : 1;
       if (aPending !== bPending) return aPending - bPending;
       return (
         getTimestampMs(b.createdAt, Number.MAX_SAFE_INTEGER) -
@@ -291,6 +350,7 @@ export function AdminView({
   const [subFilter, setSubFilter] = useState<'pending' | 'active' | 'expired'>('pending');
   const [driverFilter, setDriverFilter] = useState<'all' | 'active' | 'pending' | 'expired'>('all');
   const [rideFilter, setRideFilter] = useState<'all' | 'active' | 'completed' | 'cancelled'>('all');
+  const [adminMapFocus, setAdminMapFocus] = useState<{ lat: number; lng: number }>(NAKONDE_CENTER);
   const [activationFlow, setActivationFlow] = useState<
     Record<string, { open?: boolean; plan?: SubscriptionPlan }>
   >({});
@@ -305,6 +365,9 @@ export function AdminView({
     >
   >({});
   const [confirmDeletePromoId, setConfirmDeletePromoId] = useState<string | null>(null);
+  const [confirmDeleteAllRejectedPromos, setConfirmDeleteAllRejectedPromos] = useState(false);
+  const [deletingRejectedPromosBatch, setDeletingRejectedPromosBatch] = useState(false);
+  const [syncingPendingApprovals, setSyncingPendingApprovals] = useState(false);
   const [confirmDeleteSubId, setConfirmDeleteSubId] = useState<string | null>(null);
   const [deletingSubId, setDeletingSubId] = useState<string | null>(null);
   const [confirmDeleteAllExpiredSubs, setConfirmDeleteAllExpiredSubs] = useState(false);
@@ -335,14 +398,13 @@ export function AdminView({
     endedLocationName: '',
   });
 
-  // Sub-Admin management & Access Request state
-  const [newSubAdminEmail, setNewSubAdminEmail] = useState('');
-  const [newSubAdminName, setNewSubAdminName] = useState('');
-  const [savingSubAdmin, setSavingSubAdmin] = useState(false);
-  const [confirmRemoveSubAdminEmail, setConfirmRemoveSubAdminEmail] = useState<string | null>(null);
-  const [adminReqNote, setAdminReqNote] = useState('');
-  const [adminReqSent, setAdminReqSent] = useState(false);
-  const [sendingAdminReq, setSendingAdminReq] = useState(false);
+  // Helper Admin email management state (Main Admin only)
+  const [newHelperAdminEmail, setNewHelperAdminEmail] = useState('');
+  const [newHelperAdminName, setNewHelperAdminName] = useState('');
+  const [savingHelperAdmin, setSavingHelperAdmin] = useState(false);
+  const [confirmRemoveHelperAdminEmail, setConfirmRemoveHelperAdminEmail] = useState<string | null>(
+    null
+  );
 
   // Pricing & App Controls Form State
   const [priceDraft, setPriceDraft] = useState<PricingSettings>(pricing);
@@ -366,7 +428,7 @@ export function AdminView({
     return () => window.clearInterval(t);
   }, []);
 
-  // Verify Top Admin (sole) or Sub-Admin (subscriptions-only) & log unauthorized attempts to /admin_alerts
+  // Verify Main Admin or Helper Admin email (full Admin privileges) & log unauthorized attempts to /admin_alerts
   useEffect(() => {
     let cancelled = false;
     const logUnauthorizedAttempt = async (rejectedUser: User) => {
@@ -401,7 +463,7 @@ export function AdminView({
       const emailLower = user.email.trim().toLowerCase();
       if (emailLower === MAIN_ADMIN_EMAIL.toLowerCase() && user.emailVerified) {
         if (!cancelled) {
-          setAdminRole('top_admin');
+          setAdminRole('main_admin');
           setCheckingAuth(false);
         }
         return;
@@ -413,9 +475,8 @@ export function AdminView({
           const snap = await getDoc(doc(db, 'admins', emailLower));
           if (!cancelled && snap.exists()) {
             const data = snap.data() as AdminUser;
-            if (data.role === 'sub_admin') {
-              setAdminRole('sub_admin');
-              setSection('subscriptions');
+            if (data.role === 'admin' || data.role === 'super_admin') {
+              setAdminRole('helper_admin');
               setCheckingAuth(false);
               return;
             }
@@ -437,7 +498,7 @@ export function AdminView({
     };
   }, [user]);
 
-  // Live listeners scoped strictly to role (Sub-Admin only loads Subscriptions & Drivers)
+  // Live listeners for all authorized Admins (Main Admin + Helper Admin emails)
   useEffect(() => {
     if (!isAuthorized) return;
 
@@ -450,10 +511,28 @@ export function AdminView({
       (err) => handleFirestoreError(err, OperationType.LIST, 'drivers')
     );
 
+    // Dedicated index-free instant listener for pending subscription approvals
+    const unsubPendingSubs = onSnapshot(
+      query(
+        collection(db, 'subscriptions'),
+        where('status', 'in', ['pending', 'code_issued']),
+        limit(200)
+      ),
+      (snap) => {
+        setPendingSubscriptions(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<SubscriptionRecord, 'id'>),
+          }))
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'subscriptions')
+    );
+
     const unsubSubs = onSnapshot(
       query(collection(db, 'subscriptions'), orderBy('createdAt', 'desc'), limit(100)),
       (snap) => {
-        setSubscriptions(
+        setRecentSubscriptions(
           snap.docs.map((d) => ({
             id: d.id,
             ...(d.data() as Omit<SubscriptionRecord, 'id'>),
@@ -463,13 +542,6 @@ export function AdminView({
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'subscriptions')
     );
-
-    if (!isTopAdmin) {
-      return () => {
-        unsubDrivers();
-        unsubSubs();
-      };
-    }
 
     const unsubCustomers = onSnapshot(
       query(collection(db, 'users_customers'), limit(100)),
@@ -492,7 +564,7 @@ export function AdminView({
     );
 
     const unsubAlerts = onSnapshot(
-      query(collection(db, 'admin_alerts'), orderBy('createdAt', 'desc'), limit(50)),
+      query(collection(db, 'admin_alerts'), orderBy('createdAt', 'desc'), limit(100)),
       (snap) =>
         setAdminAlerts(
           snap.docs.map((d) => ({
@@ -501,17 +573,6 @@ export function AdminView({
           }))
         ),
       (err) => handleFirestoreError(err, OperationType.LIST, 'admin_alerts')
-    );
-
-    const unsubAdmins = onSnapshot(
-      query(collection(db, 'admins'), limit(50)),
-      (snap) =>
-        setSubAdmins(
-          snap.docs
-            .map((d) => d.data() as AdminUser)
-            .filter((a) => a.role === 'sub_admin')
-        ),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'admins')
     );
 
     const unsubAdverts = onSnapshot(
@@ -526,68 +587,61 @@ export function AdminView({
       (err) => handleFirestoreError(err, OperationType.LIST, 'homepage_adverts')
     );
 
+    const unsubAdmins = isMainAdmin
+      ? onSnapshot(
+          query(collection(db, 'admins'), limit(50)),
+          (snap) =>
+            setHelperAdmins(
+              snap.docs
+                .map((d) => d.data() as AdminUser)
+                .filter((a) => a.role === 'admin')
+            ),
+          (err) => handleFirestoreError(err, OperationType.LIST, 'admins')
+        )
+      : () => {};
+
     return () => {
       unsubCustomers();
       unsubDrivers();
       unsubRides();
+      unsubPendingSubs();
       unsubSubs();
       unsubAlerts();
       unsubAdmins();
       unsubAdverts();
     };
-  }, [isAuthorized, isTopAdmin]);
+  }, [isAuthorized, isMainAdmin]);
 
-  // Dedicated instant unlimited listener for PENDING promo approvals (auto-expands if queue grows, zero cap)
+  // Authoritative index-free unlimited listener for ALL promo_codes (NO orderBy so legacy docs
+  // without createdAt or non-standard unapproved statuses are NEVER dropped by Firestore!)
   useEffect(() => {
-    if (!isAuthorized || !isTopAdmin) return;
-    const unsubPendingPromos = onSnapshot(
-      query(
-        collection(db, 'promo_codes'),
-        where('status', '==', 'pending'),
-        limit(pendingPromoLimit)
-      ),
+    if (!isAuthorized) return;
+    const unsubAllPromos = onSnapshot(
+      query(collection(db, 'promo_codes'), limit(promoFetchLimit)),
       (snap) => {
-        const list = snap.docs.map((d) => ({
+        const allDocs = snap.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<PromoCodeRecord, 'id'>),
         }));
-        setPendingPromoCodes(list);
-        if (list.length >= pendingPromoLimit) {
-          setPendingPromoLimit((prev) => prev + 500);
-        }
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'promo_codes')
-    );
-    return unsubPendingPromos;
-  }, [isAuthorized, isTopAdmin, pendingPromoLimit]);
-
-  // Expandable unlimited promo codes listener (starts at 200 and expands via Load More without re-subscribing other collections)
-  useEffect(() => {
-    if (!isAuthorized || !isTopAdmin) return;
-    const unsubRecentPromos = onSnapshot(
-      query(collection(db, 'promo_codes'), orderBy('createdAt', 'desc'), limit(promoFetchLimit)),
-      (snap) => {
-        setRecentPromoCodes(
-          snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<PromoCodeRecord, 'id'>),
-          }))
-        );
+        setRecentPromoCodes(allDocs);
+        setPendingPromoCodes(allDocs.filter((p) => shouldForwardPromoForApproval(p, true)));
         setRecentPromosLoaded(true);
+        if (allDocs.length >= promoFetchLimit) {
+          setPromoFetchLimit((prev) => prev + 500);
+        }
         void getCountFromServer(collection(db, 'promo_codes'))
           .then((countSnap) => setTotalPromoCount(countSnap.data().count))
           .catch(() => {});
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'promo_codes')
     );
-    return unsubRecentPromos;
-  }, [isAuthorized, isTopAdmin, promoFetchLimit]);
+    return unsubAllPromos;
+  }, [isAuthorized, promoFetchLimit]);
 
   // Automatically deactivate any active promo code that stays 30 days (1 month) without generating any income
   useEffect(() => {
     if (
       !isAuthorized ||
-      !isTopAdmin ||
       !driversLoaded ||
       !ridesLoaded ||
       !subsLoaded ||
@@ -639,7 +693,6 @@ export function AdminView({
       });
   }, [
     isAuthorized,
-    isTopAdmin,
     driversLoaded,
     ridesLoaded,
     subsLoaded,
@@ -783,7 +836,8 @@ export function AdminView({
           d.isOnline &&
           d.status === 'active' &&
           isSubscriptionCurrentlyActive(d.subscriptionStatus, d.subscriptionEndDate, nowMs) &&
-          isInsideNakondeBounds(d.lat, d.lng)
+          Number.isFinite(d.lat) &&
+          Number.isFinite(d.lng)
       ),
     [driversAsPublic, nowMs]
   );
@@ -814,9 +868,7 @@ export function AdminView({
   };
 
   const handleCopyReceiptCode = (code: string) => {
-    if (navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(code);
-    }
+    void safeCopyText(code);
     setCopiedCode(code);
     window.setTimeout(() => {
       setCopiedCode((prev) => (prev === code ? null : prev));
@@ -874,6 +926,9 @@ export function AdminView({
         }
       }
 
+      const subscriptionApprovalMsg =
+        'Congratulations for the subscription! Your B-Express driver account is now activated and ready to go online.';
+
       batch.update(doc(db, 'subscriptions', sub.id), {
         status: 'active',
         planType: matchedPlan,
@@ -882,6 +937,7 @@ export function AdminView({
         endDate: endMs,
         receiptCode: '',
         approvedByAdmin: user.email,
+        approvalMessage: subscriptionApprovalMsg,
         updatedAt: serverTimestamp(),
       });
       const keepOnline = Boolean(matchingDriver?.isOnline);
@@ -926,7 +982,21 @@ export function AdminView({
         },
         { merge: true }
       );
+      // Clear matching unread subscription approval alarm notifications once approved
+      for (const alert of adminAlerts) {
+        if (
+          !alert.read &&
+          (alert.alertType === 'subscription_approval' ||
+            alert.reason.toLowerCase().includes('subscription')) &&
+          alert.uid === sub.driverId
+        ) {
+          batch.update(doc(db, 'admin_alerts', alert.id), { read: true });
+        }
+      }
       await batch.commit();
+
+      onSubscriptionResolved?.(sub.id);
+      setPendingSubscriptions((prev) => prev.filter((s) => s.id !== sub.id));
 
       setMatchedPlanEdits((prev) => {
         const next = { ...prev };
@@ -938,7 +1008,7 @@ export function AdminView({
         [sub.driverId]: { open: false, plan: undefined },
       }));
       setAdminActionMsg(
-        `${sub.driverName} is now ACTIVATED on ${matchedPlan === 'monthly' ? 'Monthly (30 Days)' : 'Weekly (7 Days)'}! Countdown and calendar day tracking started immediately.`
+        `${sub.driverName} is now ACTIVATED on ${matchedPlan === 'monthly' ? 'Monthly (30 Days)' : 'Weekly (7 Days)'}! "Congratulations for the subscription!" sent back to the driver.`
       );
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `subscriptions/${sub.id}`);
@@ -1038,6 +1108,8 @@ export function AdminView({
             }
           : {}),
         approvedByAdmin: user.email,
+        approvalMessage:
+          'Congratulations for the subscription! Your B-Express driver account is now activated and ready to go online.',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1084,6 +1156,16 @@ export function AdminView({
         },
         { merge: true }
       );
+      for (const alert of adminAlerts) {
+        if (
+          !alert.read &&
+          (alert.alertType === 'subscription_approval' ||
+            alert.reason.toLowerCase().includes('subscription')) &&
+          alert.uid === drv.uid
+        ) {
+          batch.update(doc(db, 'admin_alerts', alert.id), { read: true });
+        }
+      }
       await batch.commit();
 
       setActivationFlow((prev) => ({
@@ -1091,7 +1173,7 @@ export function AdminView({
         [drv.uid]: { open: false, plan: undefined },
       }));
       setAdminActionMsg(
-        `${drv.name} is now ACTIVATED on ${plan === 'monthly' ? 'Monthly (30 Days)' : 'Weekly (7 Days)'}! Countdown and calendar day tracking started immediately.`
+        `${drv.name} is now ACTIVATED on ${plan === 'monthly' ? 'Monthly (30 Days)' : 'Weekly (7 Days)'}! "Congratulations for the subscription!" sent back to the driver.`
       );
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `drivers/${drv.uid}`);
@@ -1100,12 +1182,17 @@ export function AdminView({
     }
   };
 
-  // Promo Code Management: Rename before approving, Approve/Activate, Save Edits, Pause, Reject, Delete
+  // Promo Code Management: Rename before approving, Approve/Activate, Save Edits, Pause, Reject (permanent delete), Delete
   const handlePromoStatus = async (
     promo: PromoCodeRecord,
     nextStatus: 'active' | 'paused' | 'rejected' | 'pending'
   ) => {
-    if (!user?.email || !isTopAdmin) return;
+    if (!user?.email || !isAuthorized) return;
+    // Rejecting a promo code permanently deletes it out of the system so it never comes back
+    if (nextStatus === 'rejected') {
+      await handleDeletePromoCode(promo, true);
+      return;
+    }
     const edit = promoEdits[promo.id];
     const nextCode = sanitizePromoCode(edit?.code ?? promo.code);
     if (nextCode.length < 3 || nextCode.length > 24 || !/^[A-Z0-9_-]+$/.test(nextCode)) {
@@ -1144,9 +1231,14 @@ export function AdminView({
 
     try {
       const batch = writeBatch(db);
+      const promoApprovalMsg = `Start getting your earnings now by promoting your promo code ${nextCode}`;
       const activationFields =
         nextStatus === 'active'
-          ? { activatedAt: Date.now(), deactivationReason: '' }
+          ? {
+              activatedAt: Date.now(),
+              deactivationReason: '',
+              approvalMessage: promoApprovalMsg,
+            }
           : nextStatus === 'paused'
             ? { deactivationReason: 'Paused by Admin' }
             : {};
@@ -1186,7 +1278,9 @@ export function AdminView({
           if (
             !alert.read &&
             alert.alertType === 'promo_approval' &&
-            (alert.reason.includes(promo.code) || alert.reason.includes(nextCode))
+            (alert.reason.includes(promo.code) ||
+              alert.reason.includes(nextCode) ||
+              alert.uid === promo.requesterUid)
           ) {
             batch.update(doc(db, 'admin_alerts', alert.id), { read: true });
           }
@@ -1209,7 +1303,7 @@ export function AdminView({
       const renamedNote = nextCode !== promo.code ? ` (renamed from ${promo.code})` : '';
       setAdminActionMsg(
         nextStatus === 'active'
-          ? `Approved & Activated ${nextCode}${renamedNote} — now green and Ready to Be Used!`
+          ? `Approved & Activated ${nextCode}${renamedNote}! Sent "${promoApprovalMsg}" back to ${promo.requesterName}.`
           : `Saved ${nextCode}${renamedNote} (${discountPercent}% discount · K${commissionPerRideZmw}/ride · status: ${nextStatus.toUpperCase()}).`
       );
     } catch (err) {
@@ -1219,16 +1313,28 @@ export function AdminView({
 
   const handleAdminCreatePromo = async (e: FormEvent) => {
     e.preventDefault();
-    if (!user?.email || !isTopAdmin) return;
-    const cleanCode = sanitizePromoCode(quickPromoCode);
+    if (!user?.email || !isAuthorized) return;
+    const rawSanitized = sanitizePromoCode(quickPromoCode);
+    const prefixWithoutBx = rawSanitized.endsWith('BX')
+      ? rawSanitized.slice(0, -2)
+      : rawSanitized;
+    const cleanCode = formatPromoCodeWithBX(rawSanitized);
     const cleanName = quickPromoName.trim().slice(0, 100);
     const cleanPhone = (quickPromoPhone.trim() || pricing.adminMomoNumber || ADMIN_CONTACT_PHONE).slice(0, 32);
     const cleanMomo = (quickPromoMomo.trim() || cleanPhone).slice(0, 32);
     const discountPercent = Math.max(0, Math.min(90, Math.round(Number(quickPromoDiscount) || 0)));
     const commissionPerRideZmw = Math.max(0, Math.min(500, Math.round(Number(quickPromoCommission) || 0)));
 
-    if (cleanCode.length < 3 || cleanCode.length > 24 || !/^[A-Z0-9_-]+$/.test(cleanCode)) {
-      setAdminActionMsg('Promo code must be 3–24 uppercase letters, numbers, underscores, or hyphens.');
+    if (
+      prefixWithoutBx.length < 2 ||
+      !cleanCode.endsWith('BX') ||
+      cleanCode.length < 4 ||
+      cleanCode.length > 24 ||
+      !/^[A-Z0-9_-]+$/.test(cleanCode)
+    ) {
+      setAdminActionMsg(
+        'Promo code must have at least 2 letters/numbers before BX (BX is added automatically, e.g. NAKONDE20BX).'
+      );
       return;
     }
     if (cleanName.length < 2) {
@@ -1264,6 +1370,7 @@ export function AdminView({
         paidOutZmw: 0,
         status: 'active',
         reviewedByAdmin: user.email,
+        approvalMessage: `Start getting your earnings now by promoting your promo code ${cleanCode}`,
         activatedAt: Date.now(),
         deactivationReason: '',
         createdAt: serverTimestamp(),
@@ -1321,22 +1428,379 @@ export function AdminView({
     }
   };
 
-  const handleDeletePromoCode = async (promo: PromoCodeRecord) => {
-    if (!user?.email || !isTopAdmin) return;
+  const handleDeletePromoCode = async (promo: PromoCodeRecord, isReject = false) => {
+    if (!user?.email || !isAuthorized) return;
     try {
       const batch = writeBatch(db);
       batch.delete(doc(db, 'promo_codes', promo.id));
       batch.delete(doc(db, 'promo_codes_public', promo.code));
+      const deletedAlertIds = new Set<string>();
+      // Permanently remove all matching promo approval alerts in memory
+      for (const alert of adminAlerts) {
+        if (
+          alert.alertType === 'promo_approval' &&
+          (alert.reason.includes(promo.code) || alert.uid === promo.requesterUid)
+        ) {
+          batch.delete(doc(db, 'admin_alerts', alert.id));
+          deletedAlertIds.add(alert.id);
+        }
+      }
+      // Also query Firestore directly so older alerts beyond the local 100-item slice are permanently removed
+      try {
+        const alertSnap = await getDocs(
+          query(collection(db, 'admin_alerts'), where('uid', '==', promo.requesterUid), limit(100))
+        );
+        for (const d of alertSnap.docs) {
+          const data = d.data() as Partial<AdminAlert>;
+          if (
+            !deletedAlertIds.has(d.id) &&
+            (data.alertType === 'promo_approval' ||
+              (data.reason || '').toLowerCase().includes('promo code'))
+          ) {
+            batch.delete(doc(db, 'admin_alerts', d.id));
+            deletedAlertIds.add(d.id);
+          }
+        }
+      } catch {
+        // Proceed with deleting promo docs even if alert query fails
+      }
       await batch.commit();
       onPromoResolved?.(promo.id);
       setPendingPromoCodes((prev) => prev.filter((p) => p.id !== promo.id));
+      setRecentPromoCodes((prev) => prev.filter((p) => p.id !== promo.id));
       setSearchedPromoCodes((prev) => prev.filter((p) => p.id !== promo.id));
+      setPromoEdits((prev) => {
+        const next = { ...prev };
+        delete next[promo.id];
+        return next;
+      });
       setConfirmDeletePromoId(null);
-      setAdminActionMsg(`Deleted promo code ${promo.code} (${promo.requesterName}).`);
+      setAdminActionMsg(
+        isReject
+          ? `Rejected & permanently deleted promo code ${promo.code} (${promo.requesterName}) from the system.`
+          : `Permanently deleted promo code ${promo.code} (${promo.requesterName}) and all related alerts from the system.`
+      );
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `promo_codes/${promo.id}`);
     }
   };
+
+  // Permanently delete every rejected promo code directly from Firestore so none stay in the system
+  const handleDeleteAllRejectedPromos = async () => {
+    if (!isAuthorized) return;
+    setDeletingRejectedPromosBatch(true);
+    try {
+      let totalDeleted = 0;
+      for (let round = 0; round < 10; round++) {
+        const snap = await getDocs(
+          query(collection(db, 'promo_codes'), where('status', '==', 'rejected'), limit(200))
+        );
+        if (snap.empty) break;
+        const batch = writeBatch(db);
+        for (const d of snap.docs) {
+          const data = d.data() as Partial<PromoCodeRecord>;
+          batch.delete(doc(db, 'promo_codes', d.id));
+          if (data.code) {
+            batch.delete(doc(db, 'promo_codes_public', data.code));
+          }
+          totalDeleted++;
+        }
+        await batch.commit();
+        if (snap.size < 200) break;
+      }
+      setRecentPromoCodes((prev) => prev.filter((p) => p.status !== 'rejected'));
+      setSearchedPromoCodes((prev) => prev.filter((p) => p.status !== 'rejected'));
+      setConfirmDeleteAllRejectedPromos(false);
+      setAdminActionMsg(
+        totalDeleted > 0
+          ? `Permanently deleted ${totalDeleted} rejected promo code${totalDeleted === 1 ? '' : 's'} from the system.`
+          : 'No rejected promo codes remain in the system.'
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, 'promo_codes');
+    } finally {
+      setDeletingRejectedPromosBatch(false);
+    }
+  };
+
+  // Deep-scan Firestore for ALL clicked/unapproved promo codes (excluding rejected ones),
+  // normalize any stuck/legacy/missing-timestamp promo docs & recover orphaned promo alerts,
+  // and forward every single one into Admin Pending Approvals + Notification Alarm.
+  const handleSyncAllPendingApprovals = async (silent = false) => {
+    if (!isAuthorized || !user) return;
+    setSyncingPendingApprovals(true);
+    try {
+      const [allPromosSnap, allPubPromosSnap, allAlertsSnap, subSnap, drvSnap] = await Promise.all([
+        getDocs(query(collection(db, 'promo_codes'), limit(1000))),
+        getDocs(query(collection(db, 'promo_codes_public'), limit(1000))),
+        getDocs(query(collection(db, 'admin_alerts'), limit(500))),
+        getDocs(
+          query(
+            collection(db, 'subscriptions'),
+            where('status', 'in', ['pending', 'code_issued']),
+            limit(200)
+          )
+        ),
+        getDocs(query(collection(db, 'drivers'), where('status', '==', 'pending'), limit(200))),
+      ]);
+
+      const allPromos = allPromosSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<PromoCodeRecord, 'id'>),
+      }));
+      const activePublicCodes = new Set<string>();
+      allPubPromosSnap.forEach((d) => {
+        const data = d.data() as { code?: string; status?: string };
+        if (data.status === 'active') {
+          activePublicCodes.add((data.code || d.id).toUpperCase());
+        }
+      });
+      const existingAlerts = allAlertsSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<AdminAlert, 'id'>),
+      }));
+
+      const knownCodes = new Set<string>();
+      const knownRequesterUids = new Set<string>();
+      const rejectedCodes = new Set<string>();
+      const rejectedUids = new Set<string>();
+
+      for (const p of allPromos) {
+        const upperCode = sanitizePromoCode(p.code || '');
+        const bxCode = formatPromoCodeWithBX(upperCode);
+        if (upperCode) knownCodes.add(upperCode);
+        if (bxCode) knownCodes.add(bxCode);
+        if (p.requesterUid) knownRequesterUids.add(p.requesterUid);
+        if (isRejectedPromo(p)) {
+          if (upperCode) rejectedCodes.add(upperCode);
+          if (bxCode) rejectedCodes.add(bxCode);
+          if (p.requesterUid) rejectedUids.add(p.requesterUid);
+        }
+      }
+
+      const unreadPromoAlerts = existingAlerts.filter(
+        (a) =>
+          !a.read &&
+          (a.alertType === 'promo_approval' ||
+            (a.reason || '').toLowerCase().includes('promo code'))
+      );
+
+      let forwardedExistingCount = 0;
+      let recoveredFromAlertsCount = 0;
+      let backfilledAlertsCount = 0;
+      const forwardList: PromoCodeRecord[] = [];
+
+      // Pass 1: Normalize & forward every non-rejected, non-active promo doc in promo_codes
+      for (const promo of allPromos) {
+        if (isRejectedPromo(promo) || isActivePromo(promo)) {
+          continue;
+        }
+        if (!shouldForwardPromoForApproval(promo, true)) {
+          continue;
+        }
+
+        const bxCode = formatPromoCodeWithBX(promo.code || 'PROMOBX');
+        const needsDocNormalization =
+          promo.status !== 'pending' ||
+          promo.code !== bxCode ||
+          !promo.createdAt ||
+          !promo.requesterPhone ||
+          promo.requesterPhone.length < 6;
+
+        let effectivePromo: PromoCodeRecord = promo;
+
+        if (needsDocNormalization) {
+          const normalized = buildNormalizedPendingPromoPayload(promo, {
+            defaultDiscountPercent: appConfig.defaultPromoDiscountPercent,
+            defaultCommissionZmw: appConfig.defaultPromoCommissionZmw,
+          });
+          if (normalized.requesterUid) {
+            try {
+              await setDoc(doc(db, 'promo_codes', promo.id), {
+                ...normalized,
+                createdAt: promo.createdAt || serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+              forwardedExistingCount++;
+              effectivePromo = {
+                ...promo,
+                ...normalized,
+                status: 'pending',
+                code: normalized.code,
+              };
+            } catch {
+              // Keep surfacing in UI even if legacy doc cannot be normalized
+            }
+          }
+        }
+
+        forwardList.push(effectivePromo);
+
+        // Ensure an unread Notification Alarm alert exists for every forwarded promo code
+        const hasUnreadAlert = unreadPromoAlerts.some(
+          (a) =>
+            (effectivePromo.code && a.reason.includes(effectivePromo.code)) ||
+            (effectivePromo.requesterUid && a.uid === effectivePromo.requesterUid)
+        );
+        if (!hasUnreadAlert && effectivePromo.requesterUid) {
+          try {
+            const safeEmail =
+              effectivePromo.requesterEmail && effectivePromo.requesterEmail.trim().length >= 3
+                ? effectivePromo.requesterEmail.trim().slice(0, 160)
+                : 'creator@bexpress.zm';
+            await addDoc(collection(db, 'admin_alerts'), {
+              uid: effectivePromo.requesterUid,
+              email: safeEmail,
+              name: (effectivePromo.requesterName || 'Promo Creator').slice(0, 100),
+              photoUrl: '',
+              reason:
+                `Forwarded promo code ${effectivePromo.code} pending approval — ${effectivePromo.requesterName} (${effectivePromo.socialPlatform} ${effectivePromo.socialHandle})`.slice(
+                  0,
+                  160
+                ),
+              alertType: 'promo_approval',
+              read: false,
+              createdAt: serverTimestamp(),
+            });
+            backfilledAlertsCount++;
+          } catch {
+            // Continue forwarding remaining codes
+          }
+        }
+      }
+
+      // Pass 2: Search historical promo_approval alerts for any clicked promo request
+      // that never got saved to promo_codes (strictly skipping rejected or already-active codes)
+      const recoveredCodesThisRun = new Set<string>();
+      for (const alert of existingAlerts) {
+        const parsed = parsePromoAlertForRecovery(alert);
+        if (!parsed) continue;
+        if (
+          rejectedCodes.has(parsed.code) ||
+          (alert.uid && rejectedUids.has(alert.uid)) ||
+          activePublicCodes.has(parsed.code) ||
+          knownCodes.has(parsed.code) ||
+          (alert.uid && knownRequesterUids.has(alert.uid)) ||
+          recoveredCodesThisRun.has(parsed.code)
+        ) {
+          continue;
+        }
+        if (!alert.uid || !/^[a-zA-Z0-9_-]{1,128}$/.test(alert.uid)) continue;
+
+        recoveredCodesThisRun.add(parsed.code);
+        knownCodes.add(parsed.code);
+        knownRequesterUids.add(alert.uid);
+
+        const newPromoRef = doc(collection(db, 'promo_codes'));
+        const normalized = buildNormalizedPendingPromoPayload(
+          {
+            requesterUid: alert.uid,
+            requesterName: parsed.requesterName,
+            requesterEmail: alert.email || '',
+            requesterPhone: 'Pending Verify',
+            momoNumber: 'Pending Verify',
+            socialPlatform: parsed.socialPlatform,
+            socialHandle: parsed.socialHandle,
+            followersCount: 0,
+            code: parsed.code,
+            discountPercent: appConfig.defaultPromoDiscountPercent,
+            commissionPerRideZmw: appConfig.defaultPromoCommissionZmw,
+            paidOutZmw: 0,
+            status: 'pending',
+            reviewedByAdmin: '',
+          },
+          {
+            defaultDiscountPercent: appConfig.defaultPromoDiscountPercent,
+            defaultCommissionZmw: appConfig.defaultPromoCommissionZmw,
+          }
+        );
+
+        try {
+          await setDoc(newPromoRef, {
+            ...normalized,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          const recoveredRecord: PromoCodeRecord = {
+            id: newPromoRef.id,
+            ...normalized,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          };
+          forwardList.push(recoveredRecord);
+          recoveredFromAlertsCount++;
+
+          if (alert.read) {
+            try {
+              await addDoc(collection(db, 'admin_alerts'), {
+                uid: alert.uid,
+                email:
+                  alert.email && alert.email.trim().length >= 3
+                    ? alert.email.trim().slice(0, 160)
+                    : 'creator@bexpress.zm',
+                name: normalized.requesterName,
+                photoUrl: (alert.photoUrl || '').slice(0, 500),
+                reason:
+                  `Recovered promo code ${normalized.code} pending approval — ${normalized.requesterName}`.slice(
+                    0,
+                    160
+                  ),
+                alertType: 'promo_approval',
+                read: false,
+                createdAt: serverTimestamp(),
+              });
+              backfilledAlertsCount++;
+            } catch {
+              // Ignore alert backfill error
+            }
+          }
+        } catch {
+          // Continue scanning remaining alerts
+        }
+      }
+
+      const fetchedSubs = subSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<SubscriptionRecord, 'id'>),
+      }));
+      const fetchedPendingDrivers = drvSnap.docs.map((d) => d.data() as DriverProfile);
+
+      setPendingPromoCodes(forwardList);
+      setPendingSubscriptions(fetchedSubs);
+      if (fetchedPendingDrivers.length > 0) {
+        setDrivers((prev) => {
+          const map = new Map(prev.map((d) => [d.uid, d]));
+          for (const pd of fetchedPendingDrivers) map.set(pd.uid, pd);
+          return Array.from(map.values());
+        });
+      }
+
+      const totalRecoveredOrNormalized = forwardedExistingCount + recoveredFromAlertsCount;
+      if (!silent || totalRecoveredOrNormalized > 0 || backfilledAlertsCount > 0) {
+        setAdminActionMsg(
+          `Promo scan complete (rejected excluded): ${forwardList.length} pending promo code${forwardList.length === 1 ? '' : 's'} ready for approval` +
+            (totalRecoveredOrNormalized > 0
+              ? ` (${totalRecoveredOrNormalized} recovered & forwarded)`
+              : '') +
+            (backfilledAlertsCount > 0 ? ` · ${backfilledAlertsCount} alarm alert${backfilledAlertsCount === 1 ? '' : 's'} raised` : '') +
+            ` · ${fetchedSubs.length} pending subscription${fetchedSubs.length === 1 ? '' : 's'} · ${fetchedPendingDrivers.length} pending driver${fetchedPendingDrivers.length === 1 ? '' : 's'}.`
+        );
+      }
+    } catch (err) {
+      if (!silent) {
+        handleFirestoreError(err, OperationType.LIST, 'promo_codes');
+      }
+    } finally {
+      setSyncingPendingApprovals(false);
+    }
+  };
+
+  // Automatically scan & forward any missing/unapproved (non-rejected) promo codes once Admin signs in
+  useEffect(() => {
+    if (!isAuthorized || !user || autoPromoRecoveryRanRef.current) return;
+    autoPromoRecoveryRanRef.current = true;
+    void handleSyncAllPendingApprovals(true);
+  }, [isAuthorized, user]);
 
   const handleRecordPromoPayout = async (
     promo: PromoCodeRecord,
@@ -1403,15 +1867,16 @@ export function AdminView({
   };
 
   const handleDeleteRide = async (ride: RideRecord) => {
-    if (!isTopAdmin) return;
+    if (!isAuthorized) return;
     try {
       await deleteDoc(doc(db, 'rides', ride.id));
+      setRides((prev) => prev.filter((r) => r.id !== ride.id));
       setConfirmDeleteRideId(null);
       if (editingRideId === ride.id) {
         setEditingRideId(null);
       }
       setAdminActionMsg(
-        `Deleted ${ride.status} ride record for ${ride.customerName}${ride.driverName ? ` / ${ride.driverName}` : ''}.`
+        `Permanently deleted ${ride.status} ride record for ${ride.customerName}${ride.driverName ? ` / ${ride.driverName}` : ''}.`
       );
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `rides/${ride.id}`);
@@ -1419,7 +1884,7 @@ export function AdminView({
   };
 
   const handleDeleteDriver = async (drv: DriverProfile) => {
-    if (!isTopAdmin) return;
+    if (!isAuthorized) return;
     setDeletingDriverId(drv.uid);
     try {
       const batch = writeBatch(db);
@@ -1438,7 +1903,7 @@ export function AdminView({
   };
 
   const handleDeleteCustomer = async (cust: CustomerProfile) => {
-    if (!isTopAdmin) return;
+    if (!isAuthorized) return;
     setDeletingCustomerUid(cust.uid);
     try {
       await deleteDoc(doc(db, 'users_customers', cust.uid));
@@ -1452,7 +1917,7 @@ export function AdminView({
   };
 
   const handleDeleteSubscription = async (sub: SubscriptionRecord) => {
-    if (!isTopAdmin) return;
+    if (!isAuthorized) return;
     setDeletingSubId(sub.id);
     try {
       await deleteDoc(doc(db, 'subscriptions', sub.id));
@@ -1468,7 +1933,7 @@ export function AdminView({
   };
 
   const handleDeleteAllExpiredSubscriptions = async () => {
-    if (!isTopAdmin) return;
+    if (!isAuthorized) return;
     const expiredList = subscriptions.filter(
       (s) =>
         s.status === 'expired' ||
@@ -1495,7 +1960,7 @@ export function AdminView({
   };
 
   const handleClearAllAlerts = async () => {
-    if (!isTopAdmin || adminAlerts.length === 0) return;
+    if (!isAuthorized || adminAlerts.length === 0) return;
     setClearingAllAlerts(true);
     try {
       const batch = writeBatch(db);
@@ -1504,7 +1969,7 @@ export function AdminView({
       }
       await batch.commit();
       setConfirmClearAllAlerts(false);
-      setAdminActionMsg(`Deleted ${adminAlerts.length} security login alert${adminAlerts.length === 1 ? '' : 's'}.`);
+      setAdminActionMsg(`Deleted ${adminAlerts.length} alert${adminAlerts.length === 1 ? '' : 's'}.`);
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, 'admin_alerts');
     } finally {
@@ -1512,19 +1977,32 @@ export function AdminView({
     }
   };
 
+  // Permanently delete ALL cancelled rides directly from Firestore (not just the local 100-item slice) so they never reappear
   const handleDeleteAllCancelledRides = async () => {
-    if (!isTopAdmin) return;
-    const cancelledList = rides.filter((r) => r.status === 'cancelled');
-    if (cancelledList.length === 0) return;
+    if (!isAuthorized) return;
     setDeletingCancelledBatch(true);
     try {
-      const batch = writeBatch(db);
-      for (const r of cancelledList.slice(0, 450)) {
-        batch.delete(doc(db, 'rides', r.id));
+      let totalDeleted = 0;
+      for (let round = 0; round < 10; round++) {
+        const snap = await getDocs(
+          query(collection(db, 'rides'), where('status', '==', 'cancelled'), limit(450))
+        );
+        if (snap.empty) break;
+        const batch = writeBatch(db);
+        for (const d of snap.docs) {
+          batch.delete(doc(db, 'rides', d.id));
+          totalDeleted++;
+        }
+        await batch.commit();
+        if (snap.size < 450) break;
       }
-      await batch.commit();
+      setRides((prev) => prev.filter((r) => r.status !== 'cancelled'));
       setConfirmDeleteAllCancelled(false);
-      setAdminActionMsg(`Deleted ${cancelledList.length} cancelled ride${cancelledList.length === 1 ? '' : 's'}.`);
+      setAdminActionMsg(
+        totalDeleted > 0
+          ? `Permanently deleted all ${totalDeleted} cancelled ride${totalDeleted === 1 ? '' : 's'} from the system.`
+          : 'No cancelled rides remain in the system.'
+      );
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, 'rides');
     } finally {
@@ -1532,28 +2010,28 @@ export function AdminView({
     }
   };
 
-  const handleAddSubAdmin = async (
+  const handleAddHelperAdmin = async (
     emailInput: string,
     helperName?: string,
     markAlertId?: string
   ) => {
-    if (!user?.email || !isTopAdmin) return;
+    if (!user?.email || !isMainAdmin) return;
     const emailLower = emailInput.trim().toLowerCase();
     if (!/^[^/\s]+@[^/\s]+\.[^/\s]+$/.test(emailLower) || emailLower.length > 160) {
-      setAdminActionMsg('Enter a valid Google email address for the Sub-Admin.');
+      setAdminActionMsg('Enter a valid Google email address for the Helper Admin.');
       return;
     }
     if (emailLower === MAIN_ADMIN_EMAIL.toLowerCase()) {
-      setAdminActionMsg('Top Admin is already permanently authorized and cannot be added as a Sub-Admin.');
+      setAdminActionMsg('Main Admin is already permanently authorized.');
       return;
     }
-    setSavingSubAdmin(true);
+    setSavingHelperAdmin(true);
     try {
       const batch = writeBatch(db);
       batch.set(doc(db, 'admins', emailLower), {
         email: emailLower,
         addedBy: user.email,
-        role: 'sub_admin',
+        role: 'admin',
         ...(helperName && helperName.trim() ? { name: helperName.trim().slice(0, 100) } : {}),
         createdAt: serverTimestamp(),
       });
@@ -1561,55 +2039,27 @@ export function AdminView({
         batch.update(doc(db, 'admin_alerts', markAlertId), { read: true });
       }
       await batch.commit();
-      setNewSubAdminEmail('');
-      setNewSubAdminName('');
+      setNewHelperAdminEmail('');
+      setNewHelperAdminName('');
       setAdminActionMsg(
-        `Added ${emailLower} as Sub-Admin (Subscriptions Approval Only).`
+        `Added ${emailLower} as an authorized Helper Admin (full Admin access).`
       );
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `admins/${emailLower}`);
     } finally {
-      setSavingSubAdmin(false);
+      setSavingHelperAdmin(false);
     }
   };
 
-  const handleRemoveSubAdmin = async (emailToRemove: string) => {
-    if (!isTopAdmin) return;
+  const handleRemoveHelperAdmin = async (emailToRemove: string) => {
+    if (!isMainAdmin) return;
     const emailLower = emailToRemove.trim().toLowerCase();
     try {
       await deleteDoc(doc(db, 'admins', emailLower));
-      setConfirmRemoveSubAdminEmail(null);
-      setAdminActionMsg(`Removed Sub-Admin access for ${emailLower}.`);
+      setConfirmRemoveHelperAdminEmail(null);
+      setAdminActionMsg(`Removed Helper Admin access for ${emailLower}.`);
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `admins/${emailLower}`);
-    }
-  };
-
-  const handleRequestSubAdminAccess = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!user || !user.email || !user.emailVerified || adminReqSent) return;
-    setSendingAdminReq(true);
-    try {
-      const note = adminReqNote.trim().slice(0, 100);
-      const reason = note
-        ? `Admin Access Request (Sub-Admin): ${note}`
-        : 'Admin Access Request: Requesting Sub-Admin access to help approve driver subscriptions';
-      await addDoc(collection(db, 'admin_alerts'), {
-        uid: user.uid,
-        email: user.email,
-        name: user.displayName || 'B-Express User',
-        photoUrl: user.photoURL || '',
-        reason: reason.slice(0, 160),
-        alertType: 'admin_request',
-        read: false,
-        createdAt: serverTimestamp(),
-      });
-      setAdminReqSent(true);
-      setAdminReqNote('');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'admin_alerts');
-    } finally {
-      setSendingAdminReq(false);
     }
   };
 
@@ -1672,7 +2122,19 @@ export function AdminView({
         isOnline: false,
         updatedAt: serverTimestamp(),
       });
+      for (const alert of adminAlerts) {
+        if (
+          !alert.read &&
+          (alert.alertType === 'subscription_approval' ||
+            alert.reason.toLowerCase().includes('subscription')) &&
+          alert.uid === sub.driverId
+        ) {
+          batch.update(doc(db, 'admin_alerts', alert.id), { read: true });
+        }
+      }
       await batch.commit();
+      onSubscriptionResolved?.(sub.id);
+      setPendingSubscriptions((prev) => prev.filter((s) => s.id !== sub.id));
       setAdminActionMsg(`Rejected payment receipt for ${sub.driverName}.`);
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `subscriptions/${sub.id}`);
@@ -1772,7 +2234,7 @@ export function AdminView({
           <div>
             <h2 className="text-2xl font-extrabold text-blue-950">Admin Restricted Access</h2>
             <p className="text-sm text-slate-600 mt-2">
-              Only the Top Admin (<span className="font-mono font-semibold text-blue-900">{MAIN_ADMIN_EMAIL}</span>) or an approved Sub-Admin (subscriptions only) can access this panel. Other attempts are logged under Security Alerts.
+              Only the Main Admin (<span className="font-mono font-semibold text-blue-900">{MAIN_ADMIN_EMAIL}</span>) or an authorized Helper Admin email added by Main Admin can access this panel. Other attempts are logged under Notification Alarm &amp; Alerts.
             </p>
           </div>
           <button
@@ -1805,45 +2267,9 @@ export function AdminView({
           <div>
             <h2 className="text-xl font-extrabold text-red-700">Access Denied - Not an Admin</h2>
             <p className="text-sm text-slate-600 mt-2">
-              Signed in as <span className="font-mono font-semibold text-slate-900">{user.email}</span>. This account is not authorized for the B-Express Admin Panel, and the Top Admin has been notified.
+              Signed in as <span className="font-mono font-semibold text-slate-900">{user.email}</span>. This account is not authorized for the B-Express Admin Panel. Ask the Main Admin (<span className="font-mono font-semibold text-blue-900">{MAIN_ADMIN_EMAIL}</span>) to add your email under Helper Admins if needed.
             </p>
           </div>
-
-          {user.emailVerified && (
-            <div className="bg-blue-50/60 border border-blue-200 rounded-2xl p-4 text-left space-y-3">
-              <div className="flex items-center gap-2 text-xs font-extrabold text-blue-950">
-                <UserPlus className="w-4 h-4 text-blue-700 shrink-0" />
-                Request Sub-Admin Access (Subscriptions Helper)
-              </div>
-              <p className="text-[11px] text-slate-600 leading-relaxed">
-                Need access to help approve driver subscriptions? Send a request to the Top Admin — it will appear under Security Alerts for approval.
-              </p>
-              {adminReqSent ? (
-                <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold rounded-xl px-3 py-2.5 flex items-center gap-2">
-                  <Check className="w-4 h-4 shrink-0" />
-                  Request sent! The Top Admin will review your request under Security Alerts.
-                </div>
-              ) : (
-                <form onSubmit={handleRequestSubAdminAccess} className="space-y-2.5">
-                  <input
-                    type="text"
-                    maxLength={100}
-                    value={adminReqNote}
-                    onChange={(e) => setAdminReqNote(e.target.value)}
-                    placeholder="Short note (e.g. Nakonde office assistant)"
-                    className="w-full min-h-[38px] px-3 bg-white border border-blue-200 rounded-xl text-xs outline-none focus:border-blue-600"
-                  />
-                  <button
-                    type="submit"
-                    disabled={sendingAdminReq}
-                    className="w-full min-h-[40px] bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white font-extrabold text-xs rounded-xl transition-colors"
-                  >
-                    {sendingAdminReq ? 'Sending Request...' : 'Request to Be Sub-Admin'}
-                  </button>
-                </form>
-              )}
-            </div>
-          )}
 
           <button
             type="button"
@@ -1857,7 +2283,8 @@ export function AdminView({
     );
   }
 
-  const activeSection: AdminSection = isSubAdmin ? 'subscriptions' : section;
+  const activeSection: AdminSection =
+    section === 'admins' && !isMainAdmin ? 'overview' : section;
 
   const filteredSubs = subscriptions.filter((s) => {
     if (subFilter === 'pending') return s.status === 'pending' || s.status === 'code_issued';
@@ -1865,82 +2292,85 @@ export function AdminView({
     return s.status === 'expired' || (s.status === 'active' && s.endDate <= nowMs) || s.status === 'rejected';
   });
 
-  const sidebarItems: { id: AdminSection; label: string; icon: RealIconName }[] = isSubAdmin
-    ? [
-        {
-          id: 'subscriptions',
-          label: `Subscriptions (${kpis.pendingPayments})`,
-          icon: 'cash',
-        },
-      ]
-    : [
-        { id: 'overview', label: 'Overview & Map', icon: 'home' },
-        {
-          id: 'subscriptions',
-          label: `Subscriptions (${kpis.pendingPayments})`,
-          icon: 'cash',
-        },
-        {
-          id: 'drivers',
-          label: `Drivers (${kpis.pendingDriverApprovals})`,
-          icon: 'car',
-        },
-        {
-          id: 'adverts',
-          label: `Home Adverts (${homepageAdverts.filter((a) => a.status === 'active' && a.endDate > nowMs).length})`,
-          icon: 'star',
-        },
-        {
-          id: 'promos',
-          label: `Promo Codes (${promoCodes.filter((p) => p.status === 'pending').length})`,
-          icon: 'promoGift',
-        },
-        { id: 'rides', label: 'Rides & Pickups', icon: 'moto' },
-        { id: 'rankings', label: 'Weekly Top Drivers', icon: 'star' },
-        {
-          id: 'alerts',
-          label: `Logins & Alerts (${kpis.unreadAlerts})`,
-          icon: 'shield',
-        },
-        { id: 'pricing', label: 'Rates & Peak Hours', icon: 'clock' },
-        { id: 'app_controls', label: 'App Controls CMS', icon: 'settings' },
-        {
-          id: 'admins',
-          label: `Top Admin & Sub-Admins (${subAdmins.length})`,
-          icon: 'phone',
-        },
-      ];
+  const pendingApprovalsTotal =
+    allPendingPromos.length + kpis.pendingPayments + kpis.pendingDriverApprovals;
+  const totalNotificationAlarmCount = pendingApprovalsTotal + kpis.unreadAlerts;
+
+  const sidebarItems: { id: AdminSection; label: string; icon: RealIconName; alertCount?: number }[] = [
+    { id: 'overview', label: 'Overview & Map', icon: 'home' },
+    {
+      id: 'alerts',
+      label: `Notification Alarm (${totalNotificationAlarmCount})`,
+      icon: 'shield',
+      alertCount: totalNotificationAlarmCount,
+    },
+    {
+      id: 'subscriptions',
+      label: `Subscriptions (${kpis.pendingPayments})`,
+      icon: 'cash',
+      alertCount: kpis.pendingPayments,
+    },
+    {
+      id: 'promos',
+      label: `Promo Codes (${allPendingPromos.length})`,
+      icon: 'promoGift',
+      alertCount: allPendingPromos.length,
+    },
+    {
+      id: 'drivers',
+      label: `Drivers (${kpis.pendingDriverApprovals})`,
+      icon: 'car',
+      alertCount: kpis.pendingDriverApprovals,
+    },
+    {
+      id: 'adverts',
+      label: `Home Adverts (${homepageAdverts.filter((a) => a.status === 'active' && a.endDate > nowMs).length})`,
+      icon: 'star',
+    },
+    { id: 'rides', label: 'Rides & Pickups', icon: 'moto' },
+    { id: 'rankings', label: 'Weekly Top Drivers', icon: 'star' },
+    { id: 'pricing', label: 'Rates & Peak Hours', icon: 'clock' },
+    { id: 'app_controls', label: 'App Controls CMS', icon: 'settings' },
+    ...(isMainAdmin
+      ? [
+          {
+            id: 'admins' as const,
+            label: `Admin & Helpers (${helperAdmins.length})`,
+            icon: 'phone' as const,
+          },
+        ]
+      : []),
+  ];
 
   return (
     <div className="flex-1 flex flex-col lg:flex-row h-full overflow-hidden bg-blue-50/30">
       {/* Admin Sidebar */}
       <aside className="lg:w-64 bg-white border-b lg:border-b-0 lg:border-r border-blue-100 p-3 lg:p-4 flex lg:flex-col gap-1.5 overflow-x-auto shrink-0">
-        {isSubAdmin && (
-          <div className="hidden lg:block mb-2 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs">
-            <div className="font-extrabold text-amber-950 flex items-center gap-1.5">
-              <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0" />
-              Sub-Admin Mode
-            </div>
-            <p className="text-[11px] text-amber-800 mt-1">
-              Subscription approvals only. Other admin panels are reserved for the Top Admin.
-            </p>
-          </div>
-        )}
         {sidebarItems.map((item) => {
           const active = activeSection === item.id;
+          const hasAlarm = (item.alertCount || 0) > 0;
           return (
             <button
               key={item.id}
               type="button"
               onClick={() => setSection(item.id)}
-              className={`min-h-[42px] px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-2.5 transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-[42px] px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between gap-2 transition-colors whitespace-nowrap shrink-0 ${
                 active
                   ? 'bg-blue-700 text-white shadow-sm'
-                  : 'text-blue-950 hover:bg-blue-50'
+                  : hasAlarm && item.id === 'alerts'
+                    ? 'bg-red-50 text-red-900 border border-red-300 hover:bg-red-100'
+                    : 'text-blue-950 hover:bg-blue-50'
               }`}
             >
-              <RealIcon name={item.icon} alt={item.label} className="w-5 h-5 shrink-0" />
-              <span>{item.label}</span>
+              <span className="flex items-center gap-2.5 min-w-0">
+                <RealIcon name={item.icon} alt={item.label} className="w-5 h-5 shrink-0" />
+                <span className="truncate">{item.label}</span>
+              </span>
+              {hasAlarm && !active && (
+                <span className="px-1.5 py-0.5 rounded-md bg-red-600 text-white font-mono text-[10px] font-extrabold leading-none">
+                  {item.alertCount}
+                </span>
+              )}
             </button>
           );
         })}
@@ -1957,194 +2387,224 @@ export function AdminView({
           </div>
         )}
 
-        {isSubAdmin && (
-          <div className="bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
-            <div className="flex items-center gap-2 font-bold">
-              <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0" />
-              <span>
-                Signed in as <span className="font-mono">{user.email}</span> · Sub-Admin (Driver Subscription Approvals Only)
-              </span>
-            </div>
-          </div>
-        )}
-
-        {/* Pending Subscription Requests Banner */}
-        {kpis.pendingPayments > 0 && activeSection !== 'subscriptions' && (
-          <div className="bg-blue-50 border border-blue-300 rounded-2xl px-4 py-3 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 text-blue-950 text-xs font-bold">
-              <RealIcon name="shield" alt="Pending" className="w-5 h-5 shrink-0" />
-              <span>
-                {kpis.pendingPayments} driver{kpis.pendingPayments === 1 ? ' is' : 's are'} asking for subscription — Accept to activate immediately and start their countdown.
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setSection('subscriptions');
-                setSubFilter('pending');
-              }}
-              className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold rounded-lg shrink-0"
-            >
-              Review Requests
-            </button>
-          </div>
-        )}
-
-        {/* Direct Pending Promo Code Approval Notification Banner (Top Admin Only — Instant 1-Click Approve) */}
-        {isTopAdmin && allPendingPromos.length > 0 && activeSection !== 'promos' && (
-          <div className="bg-amber-50 border-2 border-amber-400 rounded-2xl px-4 py-3 space-y-2.5 shadow-xs">
+        {/* Unified Live Notification Alarm for EVERYTHING Needing Admin Approval */}
+        {(pendingApprovalsTotal > 0 || kpis.unreadAlerts > 0) && (
+          <div className="bg-red-50 border-2 border-red-400 rounded-2xl p-4 space-y-3 shadow-xs">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 text-amber-950 text-xs font-bold">
-                <RealIcon name="promoGift" alt="Pending Promo" className="w-5 h-5 shrink-0" />
-                <span>
-                  {allPendingPromos.length} new promo code{allPendingPromos.length === 1 ? ' is' : 's are'}{' '}
-                  <span className="underline">Pending Approval</span> right now — approve instantly!
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setSection('promos');
-                  setPromoFilter('pending');
-                }}
-                className="px-3.5 py-1.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-extrabold rounded-lg shrink-0"
-              >
-                Open Pending Queue ({allPendingPromos.length})
-              </button>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {allPendingPromos.slice(0, 6).map((p) => (
-                <div
-                  key={p.id}
-                  className="inline-flex items-center gap-2 bg-white border border-amber-300 rounded-xl px-2.5 py-1.5 text-xs"
-                >
-                  <span className="font-mono font-extrabold text-blue-950">{p.code}</span>
-                  <span className="text-slate-500 text-[11px]">{p.requesterName}</span>
-                  <button
-                    type="button"
-                    onClick={() => void handlePromoStatus(p, 'active')}
-                    className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-extrabold rounded-lg inline-flex items-center gap-1"
-                  >
-                    <Check className="w-3 h-3" />
-                    Approve Now
-                  </button>
+              <div className="flex items-center gap-2.5 text-red-950">
+                <div className="w-9 h-9 rounded-xl bg-red-600 text-white flex items-center justify-center shrink-0">
+                  <BellRing className="w-5 h-5" />
                 </div>
-              ))}
+                <div>
+                  <div className="text-sm font-extrabold text-red-950">
+                    Notification Alarm — {pendingApprovalsTotal} Pending Approval{pendingApprovalsTotal === 1 ? '' : 's'}
+                    {kpis.unreadAlerts > 0 ? ` · ${kpis.unreadAlerts} Unread Alert${kpis.unreadAlerts === 1 ? '' : 's'}` : ''}
+                  </div>
+                  <div className="text-[11px] font-semibold text-red-800">
+                    Every promo code request, driver subscription, and driver registration needing approval appears here instantly.
+                  </div>
+                </div>
+              </div>
+              {activeSection !== 'alerts' && (
+                <button
+                  type="button"
+                  onClick={() => setSection('alerts')}
+                  className="px-3.5 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-extrabold rounded-xl shrink-0"
+                >
+                  Open Notification Alarm
+                </button>
+              )}
             </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {allPendingPromos.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSection('promos');
+                    setPromoFilter('pending');
+                  }}
+                  className="px-3 py-1.5 bg-amber-100 hover:bg-amber-200 border border-amber-400 text-amber-950 font-extrabold rounded-xl inline-flex items-center gap-1.5"
+                >
+                  <span>Promo Codes Pending: {allPendingPromos.length}</span>
+                </button>
+              )}
+              {kpis.pendingPayments > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSection('subscriptions');
+                    setSubFilter('pending');
+                  }}
+                  className="px-3 py-1.5 bg-blue-100 hover:bg-blue-200 border border-blue-400 text-blue-950 font-extrabold rounded-xl inline-flex items-center gap-1.5"
+                >
+                  <span>Driver Subscriptions Pending: {kpis.pendingPayments}</span>
+                </button>
+              )}
+              {kpis.pendingDriverApprovals > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSection('drivers');
+                    setDriverFilter('pending');
+                  }}
+                  className="px-3 py-1.5 bg-emerald-100 hover:bg-emerald-200 border border-emerald-400 text-emerald-950 font-extrabold rounded-xl inline-flex items-center gap-1.5"
+                >
+                  <span>New Drivers Pending: {kpis.pendingDriverApprovals}</span>
+                </button>
+              )}
+            </div>
+
+            {/* Instant 1-Click Promo Code Approvals right inside the Alarm */}
+            {allPendingPromos.length > 0 && activeSection !== 'promos' && (
+              <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-red-200">
+                <span className="text-[11px] font-extrabold text-red-900">
+                  Instant Promo Approvals:
+                </span>
+                {allPendingPromos.slice(0, 6).map((p) => (
+                  <div
+                    key={p.id}
+                    className="inline-flex items-center gap-2 bg-white border border-amber-300 rounded-xl px-2.5 py-1.5 text-xs"
+                  >
+                    <span className="font-mono font-extrabold text-blue-950">{p.code}</span>
+                    <span className="text-slate-500 text-[11px]">{p.requesterName}</span>
+                    <button
+                      type="button"
+                      onClick={() => void handlePromoStatus(p, 'active')}
+                      className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-extrabold rounded-lg inline-flex items-center gap-1"
+                    >
+                      <Check className="w-3 h-3" />
+                      Approve Now
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
-        {/* Unread Security Alert / Admin Request / Promo Approval Notification Banner (Top Admin Only) */}
-        {isTopAdmin && kpis.unreadAlerts > 0 && activeSection !== 'alerts' && (
-          <div className="bg-red-50 border border-red-200 rounded-2xl px-4 py-3 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 text-red-800 text-xs font-bold">
-              <RealIcon name="shield" alt="Alert" className="w-5 h-5 shrink-0" />
-              <span>
-                {kpis.unreadAlerts} unread alert{kpis.unreadAlerts === 1 ? '' : 's'} (promo code approvals, security alerts &amp; admin requests).
+        {/* Admin KPI Row */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
+          <div className="bg-white border border-blue-100 rounded-2xl p-4">
+            <div className="text-xs font-semibold text-slate-500">Total Customers</div>
+            <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
+              {kpis.totalCustomers}
+            </div>
+          </div>
+          <div className="bg-white border border-blue-100 rounded-2xl p-4">
+            <div className="text-xs font-semibold text-slate-500">Drivers (Bikes, Cars &amp; Trucks)</div>
+            <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
+              {kpis.totalDrivers}
+            </div>
+          </div>
+          <div className="bg-white border border-blue-100 rounded-2xl p-4">
+            <div className="text-xs font-semibold text-slate-500">Activated Drivers</div>
+            <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-700 mt-1">
+              {kpis.activeDriversCount}{' '}
+              <span className="text-xs font-semibold text-slate-500">
+                ({kpis.onlineCount} online)
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => setSection('alerts')}
-              className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-lg shrink-0"
-            >
-              Inspect Alerts
-            </button>
           </div>
-        )}
-
-        {/* Role-Scoped KPI Row */}
-        {isSubAdmin ? (
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="bg-white border border-blue-200 rounded-2xl p-4">
-              <div className="text-xs font-semibold text-slate-500">Pending Subscription Requests</div>
-              <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-700 mt-1">
-                {kpis.pendingPayments}
-              </div>
-            </div>
-            <div className="bg-white border border-emerald-200 rounded-2xl p-4">
-              <div className="text-xs font-semibold text-slate-500">Activated Drivers</div>
-              <div className="text-2xl font-extrabold font-mono tabular-nums text-emerald-700 mt-1">
-                {kpis.activeDriversCount}
-              </div>
-            </div>
-            <div className="bg-white border border-blue-100 rounded-2xl p-4">
-              <div className="text-xs font-semibold text-slate-500">Total Registered Drivers</div>
-              <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
-                {kpis.totalDrivers}
-              </div>
+          <div className="bg-white border border-blue-100 rounded-2xl p-4">
+            <div className="text-xs font-semibold text-slate-500">Clients Picked Up</div>
+            <div className="text-2xl font-extrabold font-mono tabular-nums text-emerald-700 mt-1">
+              {kpis.totalPickedUp}{' '}
+              <span className="text-xs font-semibold text-slate-500">
+                ({kpis.pickedUpActiveCount} active)
+              </span>
             </div>
           </div>
-        ) : (
-          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
-            <div className="bg-white border border-blue-100 rounded-2xl p-4">
-              <div className="text-xs font-semibold text-slate-500">Total Customers</div>
-              <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
-                {kpis.totalCustomers}
-              </div>
-            </div>
-            <div className="bg-white border border-blue-100 rounded-2xl p-4">
-              <div className="text-xs font-semibold text-slate-500">Drivers (Bikes, Cars &amp; Trucks)</div>
-              <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
-                {kpis.totalDrivers}
-              </div>
-            </div>
-            <div className="bg-white border border-blue-100 rounded-2xl p-4">
-              <div className="text-xs font-semibold text-slate-500">Activated Drivers</div>
-              <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-700 mt-1">
-                {kpis.activeDriversCount}{' '}
-                <span className="text-xs font-semibold text-slate-500">
-                  ({kpis.onlineCount} online)
-                </span>
-              </div>
-            </div>
-            <div className="bg-white border border-blue-100 rounded-2xl p-4">
-              <div className="text-xs font-semibold text-slate-500">Clients Picked Up</div>
-              <div className="text-2xl font-extrabold font-mono tabular-nums text-emerald-700 mt-1">
-                {kpis.totalPickedUp}{' '}
-                <span className="text-xs font-semibold text-slate-500">
-                  ({kpis.pickedUpActiveCount} active)
-                </span>
-              </div>
-            </div>
-            <div className="bg-white border border-blue-100 rounded-2xl p-4">
-              <div className="text-xs font-semibold text-slate-500">Fleet Fares (Admin)</div>
-              <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
-                K{kpis.totalRideRevenueZmw}
-              </div>
-            </div>
-            <div className="bg-white border border-emerald-200 rounded-2xl p-4 bg-emerald-50/30">
-              <div className="text-xs font-semibold text-emerald-800">Subscriptions Revenue</div>
-              <div className="text-2xl font-extrabold font-mono tabular-nums text-emerald-700 mt-1">
-                K{kpis.totalCashSubsZmw}
-              </div>
+          <div className="bg-white border border-blue-100 rounded-2xl p-4">
+            <div className="text-xs font-semibold text-slate-500">Fleet Fares (Admin)</div>
+            <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
+              K{kpis.totalRideRevenueZmw}
             </div>
           </div>
-        )}
+          <div className="bg-white border border-emerald-200 rounded-2xl p-4 bg-emerald-50/30">
+            <div className="text-xs font-semibold text-emerald-800">Subscriptions Revenue</div>
+            <div className="text-2xl font-extrabold font-mono tabular-nums text-emerald-700 mt-1">
+              K{kpis.totalCashSubsZmw}
+            </div>
+          </div>
+        </div>
 
         {/* Section 1: Overview & Live Nakonde Fleet Map */}
-        {isTopAdmin && activeSection === 'overview' && (
-          <div className="space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-lg font-extrabold text-blue-950">
-                Live Nakonde Fleet Map ({onlineDriversPublic.length} Online)
-              </h2>
-              <span className="text-xs text-slate-500">
-                Locked to Nakonde Bounds (-9.30 to -9.40, 32.75 to 32.85)
-              </span>
+        {activeSection === 'overview' && (() => {
+          const onlineMotos = onlineDriversPublic.filter((d) => d.vehicleType === 'motorcycle');
+          const onlineCars = onlineDriversPublic.filter((d) => d.vehicleType === 'car');
+          const onlineTrucks = onlineDriversPublic.filter((d) => d.vehicleType === 'truck');
+
+          return (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-lg font-extrabold text-blue-950">
+                    Live Nakonde Fleet Map ({onlineDriversPublic.length} Online)
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Live motorbike, taxi car &amp; ride truck positions with driver names and online counts per place.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-xs font-extrabold">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-sky-50 border border-sky-200 text-sky-900">
+                    <RealIcon name="moto" alt="Motorbikes" tile={false} className="w-4 h-4 rounded-full" />
+                    <span>{onlineMotos.length} Moto</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-50 border border-blue-200 text-blue-900">
+                    <RealIcon name="car" alt="Taxi Cars" tile={false} className="w-4 h-4 rounded-full" />
+                    <span>{onlineCars.length} Car</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 border border-amber-200 text-amber-900">
+                    <RealIcon name="truck" alt="Ride Trucks" tile={false} className="w-4 h-4 rounded-full" />
+                    <span>{onlineTrucks.length} Truck</span>
+                  </span>
+                </div>
+              </div>
+              <div className="h-[460px] rounded-2xl overflow-hidden border border-blue-200 bg-white">
+                <NakondeMap
+                  userLocation={null}
+                  pickup={null}
+                  dropoff={null}
+                  onlineDrivers={onlineDriversPublic}
+                  showDriverNamesOnMap={true}
+                  focusTarget={adminMapFocus}
+                  showAllLandmarks={true}
+                />
+              </div>
+              {onlineDriversPublic.length > 0 && (
+                <div className="bg-white border border-blue-100 rounded-2xl p-3 space-y-2">
+                  <div className="text-[11px] font-extrabold uppercase tracking-wider text-blue-900">
+                    Online Drivers on Map (Tap to Focus)
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {onlineDriversPublic.map((drv) => {
+                      const iconName =
+                        drv.vehicleType === 'truck'
+                          ? 'truck'
+                          : drv.vehicleType === 'motorcycle'
+                            ? 'moto'
+                            : 'car';
+                      return (
+                        <button
+                          key={drv.uid}
+                          type="button"
+                          onClick={() => setAdminMapFocus({ lat: drv.lat, lng: drv.lng })}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-blue-50/70 hover:bg-blue-100 border border-blue-200 text-xs font-bold text-blue-950 transition-colors"
+                        >
+                          <RealIcon name={iconName} alt={drv.displayName} tile={false} className="w-4 h-4 rounded-full" />
+                          <span>{drv.displayName}</span>
+                          <span className="font-mono text-[10px] text-slate-600">{drv.carPlate}</span>
+                          <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
-            <div className="h-[460px] rounded-2xl overflow-hidden border border-blue-200 bg-white">
-              <NakondeMap
-                userLocation={null}
-                pickup={null}
-                dropoff={null}
-                onlineDrivers={onlineDriversPublic}
-                focusTarget={NAKONDE_CENTER}
-                showAllLandmarks={true}
-              />
-            </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Section 2: Driver Subscription Requests & Instant Activation */}
         {activeSection === 'subscriptions' && (
@@ -2195,7 +2655,7 @@ export function AdminView({
                         ))}
                       </div>
 
-                      {isTopAdmin && expiredSubCount > 0 && (
+                      {expiredSubCount > 0 && (
                         confirmDeleteAllExpiredSubs ? (
                           <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-xl px-2.5 py-1">
                             <button
@@ -2399,8 +2859,8 @@ export function AdminView({
                         </div>
                       )}
 
-                      {/* Top Admin Delete Provisions for Subscription Logs & Expired Drivers */}
-                      {isTopAdmin && (
+                      {/* Admin Delete Provisions for Subscription Logs & Expired Drivers */}
+                      {isAuthorized && (
                         <div className="pt-2 border-t border-blue-100 flex flex-wrap items-center justify-between gap-2">
                           {isSubExpiredOrRejected && matchingDriver && !driverCurrentlyActive ? (
                             confirmDeleteDriverId === matchingDriver.uid ? (
@@ -2484,7 +2944,7 @@ export function AdminView({
         )}
 
         {/* Section 3: Driver Management -> Instant Activation Matching Driver's Selected Plan */}
-        {isTopAdmin && activeSection === 'drivers' && (() => {
+        {activeSection === 'drivers' && (() => {
           const activeDriversCount = drivers.filter(
             (d) =>
               d.status === 'active' &&
@@ -2986,7 +3446,7 @@ export function AdminView({
         })()}
 
         {/* Section 3B: Promo Codes, Social Creators, Customer & Driver Attribution, and Admin-Only Cash/MoMo Payouts */}
-        {isTopAdmin && activeSection === 'promos' && (() => {
+        {activeSection === 'promos' && (() => {
           const pendingCount = promoCodes.filter((p) => p.status === 'pending').length;
           const activeCount = promoCodes.filter((p) => p.status === 'active').length;
           const pausedCount = promoCodes.filter((p) => p.status === 'paused').length;
@@ -3014,17 +3474,61 @@ export function AdminView({
                   Promo Codes, Instant Approvals &amp; Payouts ({totalPromoCount ?? promoCodes.length})
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Unlimited promo codes (no number limit). New creator promo codes show immediately as Pending Approval with direct Admin alerts, and any active promo code generating zero income for 30 days is automatically deactivated.
+                  Unlimited promo codes system-wide (no limit on approved codes). Every promo code automatically ends with BX, shows immediately under Pending Approval &amp; Notification Alarm, and auto-deactivates after 30 days with zero income.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowQuickCreatePromo((prev) => !prev)}
-                className="min-h-[40px] px-4 bg-blue-700 hover:bg-blue-800 text-white rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-              >
-                <Plus className="w-4 h-4" />
-                {showQuickCreatePromo ? 'Hide Create Form' : 'Create Active Promo Code'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={syncingPendingApprovals}
+                  onClick={() => void handleSyncAllPendingApprovals(false)}
+                  className="min-h-[40px] px-3.5 bg-amber-100 hover:bg-amber-200 disabled:opacity-60 border border-amber-300 text-amber-950 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncingPendingApprovals ? 'animate-spin' : ''}`} />
+                  {syncingPendingApprovals ? 'Scanning & Forwarding...' : 'Search & Forward Missing Promos'}
+                </button>
+                {rejectedCount > 0 && (
+                  confirmDeleteAllRejectedPromos ? (
+                    <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-xl px-2.5 py-1">
+                      <button
+                        type="button"
+                        disabled={deletingRejectedPromosBatch}
+                        onClick={() => void handleDeleteAllRejectedPromos()}
+                        className="px-2.5 py-1 bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white rounded-lg text-xs font-extrabold inline-flex items-center gap-1 whitespace-nowrap"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        {deletingRejectedPromosBatch
+                          ? 'Deleting...'
+                          : `Confirm Delete ${rejectedCount} Rejected`}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteAllRejectedPromos(false)}
+                        className="px-2 py-1 text-xs font-bold text-slate-600 hover:text-slate-900"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteAllRejectedPromos(true)}
+                      className="min-h-[40px] px-3 bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Delete Rejected ({rejectedCount})
+                    </button>
+                  )
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowQuickCreatePromo((prev) => !prev)}
+                  className="min-h-[40px] px-4 bg-blue-700 hover:bg-blue-800 text-white rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Plus className="w-4 h-4" />
+                  {showQuickCreatePromo ? 'Hide Create Form' : 'Create Active Promo Code'}
+                </button>
+              </div>
             </div>
 
             {showQuickCreatePromo && (
@@ -3033,12 +3537,12 @@ export function AdminView({
                 className="bg-white border border-blue-200 rounded-2xl p-4 shadow-xs space-y-3"
               >
                 <div className="text-xs font-extrabold text-blue-950">
-                  Create Instant Active Promo Code (Unlimited — Active Immediately)
+                  Create Instant Active Promo Code (Unlimited — Ends with BX Automatically)
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 text-xs">
                   <div>
                     <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                      Promo Code *
+                      Promo Code (BX auto) *
                     </label>
                     <input
                       type="text"
@@ -3046,7 +3550,12 @@ export function AdminView({
                       maxLength={24}
                       value={quickPromoCode}
                       onChange={(e) => setQuickPromoCode(sanitizePromoCode(e.target.value))}
-                      placeholder="NAKONDE20"
+                      onBlur={() => {
+                        if (quickPromoCode.trim()) {
+                          setQuickPromoCode(formatPromoCodeWithBX(quickPromoCode));
+                        }
+                      }}
+                      placeholder="NAKONDE20BX"
                       className="w-full min-h-[38px] px-2.5 bg-blue-50/40 border border-blue-200 rounded-lg font-mono font-extrabold uppercase outline-none focus:bg-white focus:border-blue-600"
                     />
                   </div>
@@ -3718,10 +4227,10 @@ export function AdminView({
                         {promo.status !== 'rejected' && (
                           <button
                             type="button"
-                            onClick={() => handlePromoStatus(promo, 'rejected')}
+                            onClick={() => void handlePromoStatus(promo, 'rejected')}
                             className="min-h-[38px] px-3 border border-red-200 hover:bg-red-50 text-red-700 rounded-xl text-xs font-bold"
                           >
-                            Reject
+                            Reject &amp; Delete
                           </button>
                         )}
                         {confirmDeletePromoId === promo.id ? (
@@ -3779,7 +4288,7 @@ export function AdminView({
         })()}
 
         {/* Section 4: All Rides & Pickups Ledger (Confirmed/Completed Keeper, Dual Faces, Exact Ended Point & Full Delete) */}
-        {isTopAdmin && activeSection === 'rides' && (() => {
+        {activeSection === 'rides' && (() => {
           const activeRidesCount = rides.filter(
             (r) => r.status !== 'completed' && r.status !== 'cancelled'
           ).length;
@@ -4508,7 +5017,7 @@ export function AdminView({
         })()}
 
         {/* Section 5: Weekly Favorite Drivers Ranking & Dispatch Priority */}
-        {isTopAdmin && activeSection === 'rankings' && (
+        {activeSection === 'rankings' && (
           <div className="space-y-4">
             <div>
               <h2 className="text-lg font-extrabold text-blue-950">
@@ -4639,8 +5148,8 @@ export function AdminView({
           </div>
         )}
 
-        {/* Section 6: Customer Logins, Security Login Alerts & Admin Access Requests (With Delete Provisions) */}
-        {isTopAdmin && activeSection === 'alerts' && (() => {
+        {/* Section 6: Notification Alarm (All Pending Approvals), Security Alerts & Customer Logins */}
+        {activeSection === 'alerts' && (() => {
           const searchTerm = customerLoginSearch.trim().toLowerCase();
           const filteredCustomers = searchTerm
             ? customers.filter(
@@ -4650,18 +5159,195 @@ export function AdminView({
                   (c.phone || '').toLowerCase().includes(searchTerm)
               )
             : customers;
+          const pendingSubsList = subscriptions.filter(
+            (s) => s.status === 'pending' || s.status === 'code_issued'
+          );
+          const pendingDriversList = drivers.filter((d) => d.status === 'pending');
 
           return (
             <div className="space-y-6">
-              {/* Part A: Security Login Alerts & Admin Access Requests */}
+              {/* Part 0: Live Notification Alarm — Everything Needing Approval Right Now */}
+              <div className="bg-white border-2 border-red-300 rounded-2xl p-5 space-y-4 shadow-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-9 h-9 rounded-xl bg-red-600 text-white flex items-center justify-center shrink-0">
+                      <BellRing className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h2 className="text-lg font-extrabold text-red-950">
+                        Notification Alarm — Pending Approvals ({pendingApprovalsTotal})
+                      </h2>
+                      <p className="text-xs text-slate-600">
+                        All pending promo codes, driver subscriptions, and driver registrations appear here immediately and stay in the alarm until approved.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={syncingPendingApprovals}
+                    onClick={() => void handleSyncAllPendingApprovals(false)}
+                    className="px-3.5 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-extrabold rounded-xl inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncingPendingApprovals ? 'animate-spin' : ''}`} />
+                    {syncingPendingApprovals ? 'Scanning & Forwarding...' : 'Search & Forward Missing Promos'}
+                  </button>
+                </div>
+
+                {pendingApprovalsTotal === 0 ? (
+                  <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 text-xs font-bold text-emerald-900">
+                    All caught up — no pending promo codes, subscriptions, or driver registrations waiting for approval.
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {/* Pending Promo Codes in Alarm */}
+                    {allPendingPromos.length > 0 && (
+                      <div className="space-y-2">
+                        <div className="text-xs font-extrabold uppercase tracking-wider text-amber-900">
+                          Promo Codes Pending Approval ({allPendingPromos.length})
+                        </div>
+                        <div className="space-y-2">
+                          {allPendingPromos.map((p) => (
+                            <div
+                              key={p.id}
+                              className="bg-amber-50/70 border border-amber-300 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                            >
+                              <div>
+                                <span className="font-mono font-extrabold text-sm text-blue-950">
+                                  {p.code}
+                                </span>{' '}
+                                <span className="font-bold text-slate-800">— {p.requesterName}</span>
+                                <span className="text-slate-600">
+                                  {' '}
+                                  ({p.socialPlatform} {p.socialHandle} · MoMo {p.momoNumber})
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => void handlePromoStatus(p, 'active')}
+                                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold rounded-lg inline-flex items-center gap-1"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  Approve Now
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSection('promos');
+                                    setPromoFilter('pending');
+                                  }}
+                                  className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-lg"
+                                >
+                                  Inspect
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Pending Subscriptions in Alarm */}
+                    {pendingSubsList.length > 0 && (
+                      <div className="space-y-2">
+                        <div className="text-xs font-extrabold uppercase tracking-wider text-blue-900">
+                          Driver Subscriptions Pending Approval ({pendingSubsList.length})
+                        </div>
+                        <div className="space-y-2">
+                          {pendingSubsList.map((sub) => (
+                            <div
+                              key={sub.id}
+                              className="bg-blue-50/70 border border-blue-300 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                            >
+                              <div>
+                                <span className="font-extrabold text-blue-950">{sub.driverName}</span>{' '}
+                                <span className="text-slate-600">
+                                  ({sub.planType === 'monthly' ? 'Monthly 30d' : 'Weekly 7d'} · K{sub.amountZmw} · Ref: {sub.momoReference || 'N/A'})
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={activatingDriverId === sub.driverId}
+                                  onClick={() => void handleAcceptAndActivateSubscription(sub)}
+                                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-extrabold rounded-lg inline-flex items-center gap-1"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  Accept &amp; Activate
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSection('subscriptions');
+                                    setSubFilter('pending');
+                                  }}
+                                  className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-lg"
+                                >
+                                  Review
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Pending Driver Registrations in Alarm */}
+                    {pendingDriversList.length > 0 && (
+                      <div className="space-y-2">
+                        <div className="text-xs font-extrabold uppercase tracking-wider text-emerald-900">
+                          New Driver Registrations Pending Approval ({pendingDriversList.length})
+                        </div>
+                        <div className="space-y-2">
+                          {pendingDriversList.map((drv) => (
+                            <div
+                              key={drv.uid}
+                              className="bg-emerald-50/70 border border-emerald-300 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                            >
+                              <div>
+                                <span className="font-extrabold text-slate-900">{drv.name}</span>{' '}
+                                <span className="text-slate-600">
+                                  ({formatVehicleTypeLabel(drv.vehicleType)} · {drv.carModel} · {drv.carPlate})
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleSetDriverStatus(drv.uid, 'active')}
+                                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold rounded-lg inline-flex items-center gap-1"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  Approve Driver
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSection('drivers');
+                                    setDriverFilter('pending');
+                                  }}
+                                  className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-lg"
+                                >
+                                  Inspect
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Part A: Activity & Security Alerts Feed */}
               <div className="space-y-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <h2 className="text-lg font-extrabold text-blue-950">
-                      Security Login Alerts &amp; Admin Requests ({adminAlerts.length})
+                      Alert History &amp; Security Logins ({adminAlerts.length})
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Unauthorized Admin login attempts and Sub-Admin helper requests. Top Admin can delete individual alerts or clear all.
+                      Live promo code approval notifications and unauthorized Admin login attempts. Admin can delete individual alerts or clear all.
                     </p>
                   </div>
 
@@ -4700,7 +5386,7 @@ export function AdminView({
 
                 {adminAlerts.length === 0 ? (
                   <div className="bg-white border border-blue-100 rounded-2xl p-8 text-center text-sm text-slate-500">
-                    No security alerts or admin access requests recorded.
+                    No promo approval alerts or security alerts recorded.
                   </div>
                 ) : (
                   <div className="space-y-3">
@@ -4708,15 +5394,10 @@ export function AdminView({
                       const isPromoApprovalAlert =
                         alert.alertType === 'promo_approval' ||
                         alert.reason.toLowerCase().includes('promo code');
-                      const isAccessRequest =
+                      const isSubApprovalAlert =
                         !isPromoApprovalAlert &&
-                        (alert.alertType === 'admin_request' ||
-                          alert.reason.toLowerCase().includes('admin access request'));
-                      const alertEmailLower = (alert.email || '').trim().toLowerCase();
-                      const alreadySubAdmin = subAdmins.some(
-                        (sa) => sa.email.toLowerCase() === alertEmailLower
-                      );
-                      const isMainAdminEmail = alertEmailLower === MAIN_ADMIN_EMAIL.toLowerCase();
+                        (alert.alertType === 'subscription_approval' ||
+                          alert.reason.toLowerCase().includes('subscription'));
 
                       return (
                         <div
@@ -4725,11 +5406,11 @@ export function AdminView({
                             isPromoApprovalAlert
                               ? alert.read
                                 ? 'border-blue-200 bg-blue-50/15'
-                                : 'border-blue-400 bg-blue-50/40'
-                              : isAccessRequest
+                                : 'border-amber-400 bg-amber-50/40'
+                              : isSubApprovalAlert
                                 ? alert.read
-                                  ? 'border-blue-200 bg-blue-50/20'
-                                  : 'border-amber-400 bg-amber-50/40'
+                                  ? 'border-blue-200 bg-blue-50/15'
+                                  : 'border-blue-400 bg-blue-50/50'
                                 : alert.read
                                   ? 'border-blue-100 opacity-80'
                                   : 'border-red-300 bg-red-50/30'
@@ -4742,9 +5423,9 @@ export function AdminView({
                               referrerPolicy="no-referrer"
                               className={`w-10 h-10 rounded-full object-cover border-2 shrink-0 ${
                                 isPromoApprovalAlert
-                                  ? 'border-blue-400'
-                                  : isAccessRequest
-                                    ? 'border-amber-400'
+                                  ? 'border-amber-400'
+                                  : isSubApprovalAlert
+                                    ? 'border-blue-400'
                                     : 'border-red-200'
                               }`}
                             />
@@ -4756,31 +5437,24 @@ export function AdminView({
                                 <span
                                   className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded ${
                                     isPromoApprovalAlert
-                                      ? 'bg-blue-100 text-blue-900'
-                                      : isAccessRequest
-                                        ? 'bg-amber-100 text-amber-900'
+                                      ? 'bg-amber-100 text-amber-900'
+                                      : isSubApprovalAlert
+                                        ? 'bg-blue-100 text-blue-900'
                                         : 'bg-red-100 text-red-800'
                                   }`}
                                 >
                                   {isPromoApprovalAlert
                                     ? 'Promo Approval'
-                                    : isAccessRequest
-                                      ? 'Admin Request'
-                                      : 'Unauthorized Attempt'}
+                                    : isSubApprovalAlert
+                                      ? 'Subscription Approval'
+                                      : 'Security Alert'}
                                 </span>
-                                {!isPromoApprovalAlert && alreadySubAdmin && (
-                                  <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
-                                    Sub-Admin Active
-                                  </span>
-                                )}
                               </div>
                               <div
                                 className={`text-xs font-semibold mt-0.5 ${
-                                  isPromoApprovalAlert
+                                  isPromoApprovalAlert || isSubApprovalAlert
                                     ? 'text-blue-900'
-                                    : isAccessRequest
-                                      ? 'text-amber-900'
-                                      : 'text-red-700'
+                                    : 'text-red-700'
                                 }`}
                               >
                                 {alert.reason}
@@ -4789,7 +5463,7 @@ export function AdminView({
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2 shrink-0">
-                            {isPromoApprovalAlert ? (
+                            {isPromoApprovalAlert && (
                               <button
                                 type="button"
                                 onClick={() => {
@@ -4802,20 +5476,19 @@ export function AdminView({
                                 <Check className="w-3.5 h-3.5" />
                                 Review &amp; Approve Promo
                               </button>
-                            ) : (
-                              !alreadySubAdmin && !isMainAdminEmail && (
-                                <button
-                                  type="button"
-                                  disabled={savingSubAdmin}
-                                  onClick={() =>
-                                    void handleAddSubAdmin(alert.email, alert.name, alert.id)
-                                  }
-                                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-extrabold rounded-lg inline-flex items-center gap-1 whitespace-nowrap"
-                                >
-                                  <UserPlus className="w-3.5 h-3.5" />
-                                  Approve as Sub-Admin (Subs Only)
-                                </button>
-                              )
+                            )}
+                            {isSubApprovalAlert && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSection('subscriptions');
+                                  setSubFilter('pending');
+                                }}
+                                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold rounded-lg inline-flex items-center gap-1 whitespace-nowrap"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                Review &amp; Approve Subscription
+                              </button>
                             )}
                             {!alert.read && (
                               <button
@@ -4969,7 +5642,7 @@ export function AdminView({
         })()}
 
         {/* Section 7: Separate Vehicles vs Motorbikes Rates, Peak Hours (+5%) & Subscription Plans */}
-        {isTopAdmin && activeSection === 'pricing' && (() => {
+        {activeSection === 'pricing' && (() => {
           const peakNowActive = isPeakHourActive(priceDraft, nowMs);
           const peakPct = priceDraft.peakSurchargePercent ?? 5;
           const carCategories = RIDE_CATEGORIES.filter((c) => c.vehicleType === 'car');
@@ -5561,7 +6234,7 @@ export function AdminView({
         })()}
 
         {/* Section 7B: Full App Controls CMS (Buttons, Intro, Home, Promotions & Feature Access) */}
-        {isTopAdmin && activeSection === 'app_controls' && (
+        {activeSection === 'app_controls' && (
           <form
             onSubmit={handleSaveAppConfig}
             className="bg-white border border-blue-100 rounded-2xl p-5 sm:p-6 max-w-3xl space-y-6"
@@ -5772,17 +6445,17 @@ export function AdminView({
           </form>
         )}
 
-        {/* Section 8: Single Top Admin & Sub-Admins (Subscriptions Approval Only) */}
-        {isTopAdmin && activeSection === 'admins' && (
+        {/* Section 8: Main Admin & Helper Admin Emails */}
+        {isMainAdmin && activeSection === 'admins' && (
           <div className="space-y-5 max-w-2xl">
-            {/* Sole Top Admin Card */}
+            {/* Main Admin Card */}
             <div className="bg-white border border-blue-100 rounded-2xl p-5 sm:p-6 space-y-4">
               <div>
                 <h2 className="text-lg font-extrabold text-blue-950">
-                  Top Admin (Strictly One) &amp; Contact
+                  Main Admin &amp; Contact
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  There is strictly one Top Admin (<span className="font-mono font-bold text-blue-900">{MAIN_ADMIN_EMAIL}</span>) with full system control. No second Top Admin can be added.
+                  The Main Admin (<span className="font-mono font-bold text-blue-900">{MAIN_ADMIN_EMAIL}</span>) owns full control and can add or remove trusted Helper Admin emails below.
                 </p>
               </div>
 
@@ -5792,7 +6465,7 @@ export function AdminView({
                   <div>
                     <div className="font-mono font-extrabold text-blue-950">{MAIN_ADMIN_EMAIL}</div>
                     <div className="text-[11px] text-emerald-700 font-bold">
-                      Sole Top Admin · Full Access · Locked in Security Rules
+                      Main Admin · Full Access · Locked in Security Rules
                     </div>
                   </div>
                 </div>
@@ -5818,39 +6491,39 @@ export function AdminView({
               </div>
             </div>
 
-            {/* Sub-Admins Section (Subscriptions Approval Only) */}
-            <div className="bg-white border border-amber-200 rounded-2xl p-5 sm:p-6 space-y-5">
+            {/* Helper Admin Emails Provision */}
+            <div className="bg-white border border-blue-200 rounded-2xl p-5 sm:p-6 space-y-5">
               <div>
                 <div className="flex items-center gap-2">
-                  <ShieldCheck className="w-5 h-5 text-amber-700 shrink-0" />
+                  <ShieldCheck className="w-5 h-5 text-blue-700 shrink-0" />
                   <h3 className="text-base font-extrabold text-blue-950">
-                    Sub-Admins — Subscription Approvals Only ({subAdmins.length})
+                    Helper Admin Emails ({helperAdmins.length})
                   </h3>
                 </div>
                 <p className="text-xs text-slate-600 mt-1">
-                  Add trusted helpers who can sign in to approve or reject driver subscriptions only. Sub-Admins cannot view revenue, edit pricing, manage promo codes, delete rides, or add other admins.
+                  Add trusted Google email addresses who can sign in and help manage the Admin panel (subscriptions, promo code approvals, Notification Alarm, drivers, rides, and settings). Only the Main Admin can add or delete Helper Admin emails.
                 </p>
               </div>
 
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  void handleAddSubAdmin(newSubAdminEmail, newSubAdminName);
+                  void handleAddHelperAdmin(newHelperAdminEmail, newHelperAdminName);
                 }}
-                className="bg-amber-50/50 border border-amber-200 rounded-xl p-4 space-y-3"
+                className="bg-blue-50/50 border border-blue-200 rounded-xl p-4 space-y-3"
               >
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Helper Google Email *
+                      Helper Admin Google Email *
                     </label>
                     <input
                       type="email"
                       required
-                      value={newSubAdminEmail}
-                      onChange={(e) => setNewSubAdminEmail(e.target.value)}
+                      value={newHelperAdminEmail}
+                      onChange={(e) => setNewHelperAdminEmail(e.target.value)}
                       placeholder="helper@gmail.com"
-                      className="w-full min-h-[40px] px-3 bg-white border border-amber-300 rounded-xl text-xs font-mono outline-none focus:border-blue-600"
+                      className="w-full min-h-[40px] px-3 bg-white border border-blue-300 rounded-xl text-xs font-mono outline-none focus:border-blue-600"
                     />
                   </div>
                   <div>
@@ -5860,61 +6533,61 @@ export function AdminView({
                     <input
                       type="text"
                       maxLength={100}
-                      value={newSubAdminName}
-                      onChange={(e) => setNewSubAdminName(e.target.value)}
-                      placeholder="e.g. Nakonde Office Helper"
-                      className="w-full min-h-[40px] px-3 bg-white border border-amber-300 rounded-xl text-xs outline-none focus:border-blue-600"
+                      value={newHelperAdminName}
+                      onChange={(e) => setNewHelperAdminName(e.target.value)}
+                      placeholder="e.g. Nakonde Admin Assistant"
+                      className="w-full min-h-[40px] px-3 bg-white border border-blue-300 rounded-xl text-xs outline-none focus:border-blue-600"
                     />
                   </div>
                 </div>
                 <button
                   type="submit"
-                  disabled={savingSubAdmin}
+                  disabled={savingHelperAdmin}
                   className="min-h-[40px] px-4 bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5"
                 >
                   <UserPlus className="w-4 h-4" />
-                  {savingSubAdmin ? 'Adding Sub-Admin...' : 'Add Sub-Admin (Subscriptions Only)'}
+                  {savingHelperAdmin ? 'Adding Helper Admin...' : 'Add Helper Admin Email'}
                 </button>
               </form>
 
-              {subAdmins.length === 0 ? (
+              {helperAdmins.length === 0 ? (
                 <div className="text-xs text-slate-500 text-center py-4 border border-dashed border-blue-200 rounded-xl">
-                  No Sub-Admins added yet. You can add one above or approve a request from Security Alerts.
+                  No Helper Admin emails added yet. Add a trusted Google email above to help manage B-Express.
                 </div>
               ) : (
                 <div className="space-y-2.5">
-                  {subAdmins.map((sa) => (
+                  {helperAdmins.map((ha) => (
                     <div
-                      key={sa.email}
+                      key={ha.email}
                       className="border border-blue-100 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs"
                     >
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-mono font-extrabold text-blue-950">
-                            {sa.email}
+                            {ha.email}
                           </span>
-                          <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-extrabold uppercase">
-                            Sub-Admin · Subscriptions Only
+                          <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 text-[10px] font-extrabold uppercase">
+                            Authorized Admin Helper
                           </span>
                         </div>
-                        {sa.name && (
-                          <div className="text-[11px] text-slate-600 mt-0.5">{sa.name}</div>
+                        {ha.name && (
+                          <div className="text-[11px] text-slate-600 mt-0.5">{ha.name}</div>
                         )}
                       </div>
 
-                      {confirmRemoveSubAdminEmail === sa.email ? (
+                      {confirmRemoveHelperAdminEmail === ha.email ? (
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => void handleRemoveSubAdmin(sa.email)}
+                            onClick={() => void handleRemoveHelperAdmin(ha.email)}
                             className="px-2.5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-[11px] font-extrabold"
                           >
                             Confirm Delete
                           </button>
                           <button
                             type="button"
-                            onClick={() => setConfirmRemoveSubAdminEmail(null)}
-                            className="px-2 py-1.5 border border-slate-200 text-slate-600 rounded-lg text-[11px] font-bold"
+                            onClick={() => setConfirmRemoveHelperAdminEmail(null)}
+                            className="px-2.5 py-1.5 border border-slate-200 text-slate-600 rounded-lg text-[11px] font-bold"
                           >
                             Cancel
                           </button>
@@ -5922,11 +6595,11 @@ export function AdminView({
                       ) : (
                         <button
                           type="button"
-                          onClick={() => setConfirmRemoveSubAdminEmail(sa.email)}
+                          onClick={() => setConfirmRemoveHelperAdminEmail(ha.email)}
                           className="px-2.5 py-1.5 border border-red-200 text-red-700 hover:bg-red-50 rounded-lg text-[11px] font-bold inline-flex items-center gap-1"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
-                          Delete Sub-Admin
+                          Remove Admin
                         </button>
                       )}
                     </div>
@@ -5937,8 +6610,8 @@ export function AdminView({
           </div>
         )}
 
-        {/* HOMEPAGE ADVERTS & PROMOTIONS MANAGER (TOP ADMIN ONLY) */}
-        {activeSection === 'adverts' && isTopAdmin && (
+        {/* HOMEPAGE ADVERTS & PROMOTIONS MANAGER */}
+        {activeSection === 'adverts' && (
           <AdminAdvertsPanel
             adverts={homepageAdverts}
             adminEmail={user.email || MAIN_ADMIN_EMAIL}

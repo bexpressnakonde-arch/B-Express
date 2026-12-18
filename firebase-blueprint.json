@@ -90,12 +90,12 @@
     },
     "AdminUser": {
       "title": "AdminUser",
-      "description": "Authorized Sub-Admin email record (subscription approvals only) managed by the single Top Admin",
+      "description": "Authorized helper Admin email record managed by the Main Admin",
       "type": "object",
       "properties": {
         "email": { "type": "string", "maxLength": 160 },
         "addedBy": { "type": "string", "maxLength": 160 },
-        "role": { "type": "string", "enum": ["super_admin", "admin", "sub_admin"] },
+        "role": { "type": "string", "enum": ["super_admin", "admin"] },
         "name": { "type": "string", "maxLength": 100 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -111,7 +111,7 @@
         "name": { "type": "string", "maxLength": 100 },
         "photoUrl": { "type": "string", "maxLength": 500 },
         "reason": { "type": "string", "maxLength": 160 },
-        "alertType": { "type": "string", "enum": ["unauthorized_attempt", "admin_request", "promo_approval"] },
+        "alertType": { "type": "string", "enum": ["unauthorized_attempt", "admin_request", "promo_approval", "subscription_approval"] },
         "read": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -143,6 +143,7 @@
         "activatedAt": { "type": "number" },
         "lastIncomeAt": { "type": "number" },
         "deactivationReason": { "type": "string", "maxLength": 160 },
+        "approvalMessage": { "type": "string", "maxLength": 240 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -239,6 +240,7 @@
         "promoCode": { "type": "string", "maxLength": 24 },
         "promoDiscountZmw": { "type": "number" },
         "approvedByAdmin": { "type": "string", "maxLength": 160 },
+        "approvalMessage": { "type": "string", "maxLength": 240 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

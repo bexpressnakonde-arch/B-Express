@@ -278,6 +278,17 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '16kb' }));
 
+  // Allow free embedding inside third-party windows, iframes, and converted mobile WebView apps
+  app.use((_req: Request, res: Response, next) => {
+    res.removeHeader('X-Frame-Options');
+    res.setHeader('Content-Security-Policy', 'frame-ancestors *');
+    res.setHeader(
+      'Permissions-Policy',
+      'geolocation=*, camera=*, microphone=*, clipboard-write=*, web-share=*'
+    );
+    next();
+  });
+
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, adminEmail: SOLE_ADMIN_EMAIL });
   });

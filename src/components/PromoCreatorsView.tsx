@@ -1,29 +1,46 @@
-import { type FormEvent, useEffect, useMemo, useState } from 'react';
+import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
+  addDoc,
   collection,
   doc,
+  getDoc,
   limit,
   onSnapshot,
   query,
   serverTimestamp,
+  setDoc,
+  updateDoc,
   where,
-  writeBatch,
 } from 'firebase/firestore';
 import {
+  AlertCircle,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   ExternalLink,
   Lock,
+  RefreshCw,
   Share2,
   Users,
 } from 'lucide-react';
 import {
+  formatPromoCodeWithBX,
   resolveSocialProfileUrl,
   sanitizePromoCode,
   sanitizeSafeHttpUrl,
 } from '../data/nakondePlaces';
 import { OperationType, db, handleFirestoreError } from '../firebase';
+import { safeCopyText } from '../utils/embedCompat';
+import {
+  buildNormalizedPendingPromoPayload,
+  clearQueuedPromoSubmission,
+  isRejectedPromo,
+  loadQueuedPromoSubmissions,
+  saveQueuedPromoSubmission,
+  shouldForwardPromoForApproval,
+} from '../utils/promoRecovery';
 import { RealIcon } from './RealIcon';
 import type { AppConfig, PromoCodeRecord } from '../types';
 
@@ -54,8 +71,24 @@ export function PromoCreatorsView({
   const [followersCount, setFollowersCount] = useState('');
   const [desiredCode, setDesiredCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [resendingPromoId, setResendingPromoId] = useState<string | null>(null);
   const [formMsg, setFormMsg] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState<string | null>(null);
+  const hydratedPromoIdRef = useRef<string | null>(null);
+  const autoForwardedIdsRef = useRef<Set<string>>(new Set());
+
+  const [promosLoaded, setPromosLoaded] = useState(false);
+  const autoRecoveredQueueRef = useRef<string | null>(null);
+  const autoRequeuedFirestoreIdsRef = useRef<Set<string>>(new Set());
+
+  const handleCopyPromoCode = (code: string) => {
+    void safeCopyText(code);
+    setCopiedCode(code);
+    window.setTimeout(() => {
+      setCopiedCode((prev) => (prev === code ? null : prev));
+    }, 2500);
+  };
 
   useEffect(() => {
     if (user?.displayName && !requesterName) {
@@ -98,11 +131,289 @@ export function PromoCreatorsView({
           return getCreatedAtMs(b.createdAt) - getCreatedAtMs(a.createdAt);
         });
         setMyPromos(list);
+        setPromosLoaded(true);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'promo_codes')
     );
     return unsub;
   }, [user, myPromosLimit]);
+
+  const { pendingPromos, activePromos, inactivePromos } = useMemo(() => {
+    const pending: PromoCodeRecord[] = [];
+    const active: PromoCodeRecord[] = [];
+    const inactive: PromoCodeRecord[] = [];
+    for (const promo of myPromos) {
+      if (promo.status === 'active') active.push(promo);
+      else if (promo.status === 'pending' || shouldForwardPromoForApproval(promo, false)) {
+        pending.push(promo);
+      } else {
+        inactive.push(promo);
+      }
+    }
+    return { pendingPromos: pending, activePromos: active, inactivePromos: inactive };
+  }, [myPromos]);
+
+  // Enforce 1 promo code per person: detect existing active or non-rejected unapproved promo
+  const existingActivePromo = activePromos[0] ?? null;
+  const existingUnapprovedPromo = !existingActivePromo
+    ? pendingPromos[0] ?? inactivePromos.find((p) => !isRejectedPromo(p)) ?? null
+    : null;
+
+  const hydrateFormFromPromo = (promo: PromoCodeRecord) => {
+    setRequesterName(promo.requesterName || user?.displayName || '');
+    setRequesterPhone(promo.requesterPhone || '');
+    setMomoNumber(promo.momoNumber || '');
+    setSocialPlatform(promo.socialPlatform || 'TikTok');
+    setSocialHandle(promo.socialHandle || '');
+    setSocialLink(promo.socialLink || '');
+    setEngagementSummary(promo.engagementSummary || '');
+    setFollowersCount(String(promo.followersCount ?? 0));
+    setDesiredCode(formatPromoCodeWithBX(promo.code || ''));
+  };
+
+  // Automatically bring back the user's old unapproved data into the form on load
+  useEffect(() => {
+    if (!existingUnapprovedPromo) {
+      if (myPromos.length === 0) {
+        hydratedPromoIdRef.current = null;
+      }
+      return;
+    }
+    if (hydratedPromoIdRef.current !== existingUnapprovedPromo.id) {
+      hydratedPromoIdRef.current = existingUnapprovedPromo.id;
+      hydrateFormFromPromo(existingUnapprovedPromo);
+    }
+  }, [existingUnapprovedPromo, myPromos.length]);
+
+  const sendPromoApprovalAlert = async (
+    currentUser: User,
+    code: string,
+    creatorName: string,
+    platform: string,
+    handle: string,
+    actionLabel: string
+  ) => {
+    const safeEmail =
+      currentUser.email && currentUser.email.trim().length >= 3
+        ? currentUser.email.trim().slice(0, 160)
+        : 'creator@bexpress.zm';
+    const alertReason =
+      `${actionLabel} ${code} — ${creatorName} (${platform} ${handle})`.slice(0, 160);
+    try {
+      await addDoc(collection(db, 'admin_alerts'), {
+        uid: currentUser.uid,
+        email: safeEmail,
+        name: (creatorName || currentUser.displayName || 'Creator').slice(0, 100),
+        photoUrl: (currentUser.photoURL || '').slice(0, 500),
+        reason: alertReason,
+        alertType: 'promo_approval',
+        read: false,
+        createdAt: serverTimestamp(),
+      });
+    } catch {
+      // Alert creation never blocks promo code storage; Admin scanner also pulls directly from promo_codes
+    }
+  };
+
+  // Automatically forward any non-rejected unapproved promo codes to Admin queue & Firestore pending status
+  useEffect(() => {
+    if (!user || !promosLoaded) return;
+    const toForward = myPromos.filter((p) => shouldForwardPromoForApproval(p, true));
+    for (const promo of toForward) {
+      if (onPromoCreated && !autoForwardedIdsRef.current.has(promo.id)) {
+        autoForwardedIdsRef.current.add(promo.id);
+        onPromoCreated(promo);
+      }
+      if (promo.status !== 'pending' && !autoRequeuedFirestoreIdsRef.current.has(promo.id)) {
+        autoRequeuedFirestoreIdsRef.current.add(promo.id);
+        const normalizedCode = formatPromoCodeWithBX(promo.code);
+        void updateDoc(doc(db, 'promo_codes', promo.id), {
+          code: normalizedCode,
+          status: 'pending',
+          reviewedByAdmin: '',
+          deactivationReason: '',
+          updatedAt: serverTimestamp(),
+        })
+          .then(() =>
+            sendPromoApprovalAlert(
+              user,
+              normalizedCode,
+              promo.requesterName || user.displayName || 'Creator',
+              promo.socialPlatform || 'Social Media',
+              promo.socialHandle || '@creator',
+              'Recovered promo code pending approval'
+            )
+          )
+          .catch(() => {
+            // Will also be picked up by Admin scanner
+          });
+      }
+    }
+  }, [user, promosLoaded, myPromos, onPromoCreated]);
+
+  // Recover any locally queued promo code click that failed to reach Firestore earlier
+  useEffect(() => {
+    if (!user || !promosLoaded || existingActivePromo) return;
+    if (autoRecoveredQueueRef.current === user.uid) return;
+    const queued = loadQueuedPromoSubmissions(user.uid);
+    if (queued.length === 0) return;
+
+    autoRecoveredQueueRef.current = user.uid;
+    const latest = queued[0];
+    const hasRejectedMatch = myPromos.some(
+      (p) => isRejectedPromo(p) && formatPromoCodeWithBX(p.code) === formatPromoCodeWithBX(latest.code)
+    );
+    if (hasRejectedMatch) {
+      clearQueuedPromoSubmission(user.uid, latest.code);
+      return;
+    }
+    const alreadyExists = myPromos.some(
+      (p) => formatPromoCodeWithBX(p.code) === formatPromoCodeWithBX(latest.code)
+    );
+    if (alreadyExists) {
+      clearQueuedPromoSubmission(user.uid, latest.code);
+      return;
+    }
+
+    const promoRef = doc(collection(db, 'promo_codes'));
+    const normalized = buildNormalizedPendingPromoPayload(
+      {
+        ...latest,
+        requesterUid: user.uid,
+        requesterEmail: user.email || latest.requesterEmail || '',
+      },
+      {
+        defaultDiscountPercent: config.defaultPromoDiscountPercent,
+        defaultCommissionZmw: config.defaultPromoCommissionZmw,
+      }
+    );
+
+    void setDoc(promoRef, {
+      ...normalized,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+      .then(async () => {
+        clearQueuedPromoSubmission(user.uid, latest.code);
+        onPromoCreated?.({
+          id: promoRef.id,
+          ...normalized,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+        await sendPromoApprovalAlert(
+          user,
+          normalized.code,
+          normalized.requesterName,
+          normalized.socialPlatform,
+          normalized.socialHandle,
+          'Recovered promo code pending approval'
+        );
+        setFormMsg(
+          `Your previously clicked promo code ${normalized.code} was automatically recovered and forwarded to Admin for approval!`
+        );
+      })
+      .catch(() => {
+        // Keep in queue to retry next load
+      });
+  }, [
+    user,
+    promosLoaded,
+    existingActivePromo,
+    myPromos,
+    config.defaultPromoDiscountPercent,
+    config.defaultPromoCommissionZmw,
+    onPromoCreated,
+  ]);
+
+  const previewBxCode = formatPromoCodeWithBX(desiredCode);
+
+  const handleResendForApproval = async (promo: PromoCodeRecord) => {
+    if (!user) {
+      onRequireAuth();
+      return;
+    }
+    if (isRejectedPromo(promo)) {
+      setFormError('Rejected promo codes cannot be forwarded for approval.');
+      return;
+    }
+    if (existingActivePromo) {
+      setFormError(
+        `Promo code already existing and active (${existingActivePromo.code}). Each person can only have one promo code.`
+      );
+      return;
+    }
+    setFormError(null);
+    setFormMsg(null);
+    setResendingPromoId(promo.id);
+
+    const finalCode = formatPromoCodeWithBX(promo.code);
+    if (finalCode.length < 4 || !finalCode.endsWith('BX')) {
+      setFormError('Promo code must have at least 2 characters before BX (e.g. NAKONDE10BX).');
+      setResendingPromoId(null);
+      return;
+    }
+
+    try {
+      try {
+        const existingPub = await getDoc(doc(db, 'promo_codes_public', finalCode));
+        if (existingPub.exists()) {
+          const pubData = existingPub.data() as { ownerUid?: string; status?: string };
+          if (pubData.ownerUid !== user.uid) {
+            setFormError(
+              `Promo code ${finalCode} is already existing and active. Edit your code name on the left and resend.`
+            );
+            setResendingPromoId(null);
+            return;
+          }
+        }
+      } catch {
+        // Proceed even if offline lookup is unavailable
+      }
+
+      const promoRef = doc(db, 'promo_codes', promo.id);
+      const optimisticResent: PromoCodeRecord = {
+        ...promo,
+        code: finalCode,
+        status: 'pending',
+        reviewedByAdmin: '',
+        deactivationReason: '',
+        updatedAt: Date.now(),
+      };
+      setMyPromos((prev) => prev.map((p) => (p.id === promo.id ? optimisticResent : p)));
+      onPromoCreated?.(optimisticResent);
+
+      await updateDoc(promoRef, {
+        code: finalCode,
+        status: 'pending',
+        reviewedByAdmin: '',
+        deactivationReason: '',
+        updatedAt: serverTimestamp(),
+      });
+
+      await sendPromoApprovalAlert(
+        user,
+        finalCode,
+        promo.requesterName || user.displayName || 'Creator',
+        promo.socialPlatform || 'Social Media',
+        promo.socialHandle || '@creator',
+        'Promo code resent for approval'
+      );
+
+      setFormMsg(
+        `Promo code ${finalCode} has been resent directly to the Admin panel & Notification Alarm for approval!`
+      );
+    } catch (err) {
+      console.error('Failed to resend promo code for approval:', err);
+      setFormError(
+        err instanceof Error
+          ? `Could not resend promo code right now: ${err.message}. Please try again.`
+          : 'Could not resend promo code right now. Please try again.'
+      );
+    } finally {
+      setResendingPromoId(null);
+    }
+  };
 
   const handleSubmitRequest = async (e: FormEvent) => {
     e.preventDefault();
@@ -112,7 +423,20 @@ export function PromoCreatorsView({
     }
     setFormError(null);
     setFormMsg(null);
-    const cleanCode = sanitizePromoCode(desiredCode);
+
+    // Block opening another promo code if user already has an active approved one
+    if (existingActivePromo) {
+      setFormError(
+        `Promo code already existing and active (${existingActivePromo.code}). Each person can only have one promo code.`
+      );
+      return;
+    }
+
+    const rawSanitized = sanitizePromoCode(desiredCode);
+    const prefixWithoutBx = rawSanitized.endsWith('BX')
+      ? rawSanitized.slice(0, -2)
+      : rawSanitized;
+    const finalCode = formatPromoCodeWithBX(rawSanitized);
     const followers = Number(followersCount);
 
     const cleanName = requesterName.trim();
@@ -129,8 +453,10 @@ export function PromoCreatorsView({
       setFormError('Please enter a valid profile link starting with https:// (e.g. https://tiktok.com/@yourname).');
       return;
     }
-    if (cleanCode.length < 3) {
-      setFormError('Promo code must be at least 3 letters/numbers (e.g. NAKONDE10).');
+    if (prefixWithoutBx.length < 2 || !finalCode.endsWith('BX') || finalCode.length < 4) {
+      setFormError(
+        'Enter at least 2 letters/numbers for your promo code. BX is automatically added at the end (e.g. NAKONDE10BX).'
+      );
       return;
     }
     if (!Number.isFinite(followers) || followers < 0 || followers > 100000000) {
@@ -138,99 +464,174 @@ export function PromoCreatorsView({
       return;
     }
 
+    // Automatically reflect the BX suffix in the input box
+    if (desiredCode !== finalCode) {
+      setDesiredCode(finalCode);
+    }
+
     setSubmitting(true);
     try {
-      const batch = writeBatch(db);
-      const promoRef = doc(collection(db, 'promo_codes'));
-      const alertRef = doc(collection(db, 'admin_alerts'));
-      const safeEmail =
-        user.email && user.email.trim().length >= 3
-          ? user.email.trim().slice(0, 160)
-          : 'creator@bexpress.zm';
-      const alertReason =
-        `New promo code ${cleanCode} pending approval — ${cleanName} (${socialPlatform} ${cleanHandle})`.slice(
-          0,
-          160
-        );
+      // Prevent duplicating an already active promo code in the system
+      try {
+        const existingPub = await getDoc(doc(db, 'promo_codes_public', finalCode));
+        if (existingPub.exists()) {
+          const pubData = existingPub.data() as { ownerUid?: string };
+          if (pubData.ownerUid === user.uid) {
+            setFormError(`Promo code already existing and active (${finalCode}).`);
+            return;
+          }
+          setFormError(
+            `Promo code ${finalCode} is already existing and active. Please choose a different code name.`
+          );
+          return;
+        }
+      } catch {
+        // Continue if offline cache lookup fails
+      }
 
-      const promoBase = {
-        requesterUid: user.uid,
+      // Queue click safely before writing so WebView/network interruptions can never lose a promo request
+      saveQueuedPromoSubmission({
+        uid: user.uid,
+        promoId: existingUnapprovedPromo?.id,
         requesterName: cleanName.slice(0, 100),
         requesterEmail: (user.email || '').slice(0, 160),
         requesterPhone: cleanPhone.slice(0, 32),
         momoNumber: cleanMomo.slice(0, 32),
         socialPlatform,
         socialHandle: cleanHandle.slice(0, 160),
-        ...(cleanSocialLink ? { socialLink: cleanSocialLink } : {}),
-        ...(engagementSummary.trim()
-          ? { engagementSummary: engagementSummary.trim().slice(0, 160) }
-          : {}),
+        socialLink: cleanSocialLink || undefined,
+        engagementSummary: engagementSummary.trim().slice(0, 160) || undefined,
         followersCount: Math.round(followers),
-        code: cleanCode,
-        discountPercent: config.defaultPromoDiscountPercent,
-        commissionPerRideZmw: config.defaultPromoCommissionZmw,
-        paidOutZmw: 0,
-        status: 'pending' as const,
-        reviewedByAdmin: '',
-      };
-
-      const optimisticPromo: PromoCodeRecord = {
-        id: promoRef.id,
-        ...promoBase,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      };
-
-      batch.set(promoRef, {
-        ...promoBase,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        code: finalCode,
+        discountPercent: Number(config.defaultPromoDiscountPercent ?? 10),
+        commissionPerRideZmw: Number(config.defaultPromoCommissionZmw ?? 5),
+        queuedAt: Date.now(),
       });
 
-      batch.set(alertRef, {
-        uid: user.uid,
-        email: safeEmail,
-        name: cleanName.slice(0, 100),
-        photoUrl: (user.photoURL || '').slice(0, 500),
-        reason: alertReason,
-        alertType: 'promo_approval',
-        read: false,
-        createdAt: serverTimestamp(),
-      });
+      if (existingUnapprovedPromo && !isRejectedPromo(existingUnapprovedPromo)) {
+        // Update their single existing unapproved promo doc & resend directly to Admin
+        const promoRef = doc(db, 'promo_codes', existingUnapprovedPromo.id);
+        const updatePayload = {
+          requesterName: cleanName.slice(0, 100),
+          requesterEmail: (user.email || '').slice(0, 160),
+          requesterPhone: cleanPhone.slice(0, 32),
+          momoNumber: cleanMomo.slice(0, 32),
+          socialPlatform,
+          socialHandle: cleanHandle.slice(0, 160),
+          socialLink: cleanSocialLink || '',
+          engagementSummary: engagementSummary.trim().slice(0, 160),
+          followersCount: Math.round(followers),
+          code: finalCode,
+          status: 'pending' as const,
+          reviewedByAdmin: '',
+          deactivationReason: '',
+        };
 
-      // Instant 0ms local & Admin pending handoff before server round-trip finishes
-      setMyPromos((prev) => [optimisticPromo, ...prev.filter((p) => p.id !== optimisticPromo.id)]);
-      onPromoCreated?.(optimisticPromo);
+        const optimisticUpdated: PromoCodeRecord = {
+          ...existingUnapprovedPromo,
+          ...updatePayload,
+          updatedAt: Date.now(),
+        };
 
-      try {
-        await batch.commit();
-      } catch (commitErr) {
-        setMyPromos((prev) => prev.filter((p) => p.id !== optimisticPromo.id));
-        throw commitErr;
+        setMyPromos((prev) =>
+          prev.map((p) => (p.id === existingUnapprovedPromo.id ? optimisticUpdated : p))
+        );
+        onPromoCreated?.(optimisticUpdated);
+
+        await updateDoc(promoRef, {
+          ...updatePayload,
+          updatedAt: serverTimestamp(),
+        });
+        clearQueuedPromoSubmission(user.uid, finalCode);
+
+        await sendPromoApprovalAlert(
+          user,
+          finalCode,
+          cleanName,
+          socialPlatform,
+          cleanHandle,
+          'Promo code resent for approval'
+        );
+
+        setFormMsg(
+          `Your existing promo code ${finalCode} was updated and sent directly to Admin & the Notification Alarm for approval!`
+        );
+      } else {
+        // First-time submission: save promo code doc independently first, then dispatch Admin Notification Alarm
+        const promoRef = doc(collection(db, 'promo_codes'));
+        const promoBase = buildNormalizedPendingPromoPayload(
+          {
+            requesterUid: user.uid,
+            requesterName: cleanName,
+            requesterEmail: user.email || '',
+            requesterPhone: cleanPhone,
+            momoNumber: cleanMomo,
+            socialPlatform,
+            socialHandle: cleanHandle,
+            socialLink: cleanSocialLink || undefined,
+            engagementSummary: engagementSummary.trim(),
+            followersCount: Math.round(followers),
+            code: finalCode,
+            discountPercent: config.defaultPromoDiscountPercent,
+            commissionPerRideZmw: config.defaultPromoCommissionZmw,
+            paidOutZmw: 0,
+            status: 'pending',
+            reviewedByAdmin: '',
+          },
+          {
+            defaultDiscountPercent: config.defaultPromoDiscountPercent,
+            defaultCommissionZmw: config.defaultPromoCommissionZmw,
+          }
+        );
+
+        const optimisticPromo: PromoCodeRecord = {
+          id: promoRef.id,
+          ...promoBase,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+
+        // Instant 0ms local & Admin pending handoff before server round-trip finishes
+        setMyPromos((prev) => [optimisticPromo, ...prev.filter((p) => p.id !== optimisticPromo.id)]);
+        onPromoCreated?.(optimisticPromo);
+
+        try {
+          await setDoc(promoRef, {
+            ...promoBase,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          clearQueuedPromoSubmission(user.uid, finalCode);
+        } catch (commitErr) {
+          setMyPromos((prev) => prev.filter((p) => p.id !== optimisticPromo.id));
+          throw commitErr;
+        }
+
+        await sendPromoApprovalAlert(
+          user,
+          finalCode,
+          cleanName,
+          socialPlatform,
+          cleanHandle,
+          'New promo code pending approval'
+        );
+
+        hydratedPromoIdRef.current = promoRef.id;
+        setFormMsg(
+          `Promo code ${finalCode} was sent instantly to Admin & the Notification Alarm! Once approved, it will turn green as Activated and work across all platforms for drivers and customers.`
+        );
       }
-
-      setDesiredCode('');
-      setFormMsg(
-        `Promo code ${cleanCode} was sent instantly to Admin and now appears under Promo Codes Pending Approval. Once approved, it will turn green as Activated under Active Promo Codes Ready to Be Used.`
-      );
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'promo_codes');
+      console.error('Failed to submit promo code request:', err);
+      setFormError(
+        err instanceof Error
+          ? `Could not send promo code request: ${err.message}. Your details are saved — tap Submit again to retry.`
+          : 'Could not send promo code request. Your details are saved — check your connection and retry.'
+      );
     } finally {
       setSubmitting(false);
     }
   };
-
-  const { pendingPromos, activePromos, inactivePromos } = useMemo(() => {
-    const pending: PromoCodeRecord[] = [];
-    const active: PromoCodeRecord[] = [];
-    const inactive: PromoCodeRecord[] = [];
-    for (const promo of myPromos) {
-      if (promo.status === 'pending') pending.push(promo);
-      else if (promo.status === 'active') active.push(promo);
-      else inactive.push(promo);
-    }
-    return { pendingPromos: pending, activePromos: active, inactivePromos: inactive };
-  }, [myPromos]);
 
   if (!config.promoCodesEnabled) {
     return (
@@ -276,21 +677,77 @@ export function PromoCreatorsView({
   return (
     <div className="flex-1 overflow-y-auto bg-blue-50/40 py-6 px-4 sm:px-6">
       <div className="max-w-5xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Left: Request Form */}
+        {/* Left: Request Form (1 Promo Code Per Person + Automatic BX Suffix) */}
         <div className="lg:col-span-5 bg-white border border-blue-200 rounded-3xl p-6 space-y-4 shadow-xs h-fit">
           <div>
             <span className="text-xs font-bold uppercase tracking-wider text-blue-600">
-              Influencer & Partner Program
+              Influencer &amp; Partner Program
             </span>
             <h2 className="text-xl font-extrabold text-blue-950 mt-0.5">
-              Request a Promo Code
+              {existingActivePromo
+                ? 'Your Promo Code Is Active'
+                : existingUnapprovedPromo
+                  ? 'Update & Resend Promo Code'
+                  : 'Request Your Promo Code'}
             </h2>
             <p className="text-xs text-slate-600 mt-1">
-              Create unlimited promo codes — each code immediately appears as{' '}
-              <span className="font-bold text-amber-800">Pending Approval</span> and sends a direct notification to Admin. Both riders and drivers get{' '}
+              One promo code per person (must end with <span className="font-mono font-extrabold text-blue-900">BX</span> — added automatically if forgotten). Both drivers and customers get{' '}
               <span className="font-bold text-blue-800">{config.defaultPromoDiscountPercent}% off</span>. Active codes automatically deactivate after 30 days with no income generated.
             </p>
           </div>
+
+          {existingActivePromo && (
+            <div className="bg-emerald-50 border-2 border-emerald-400 rounded-2xl p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="inline-flex items-center gap-1.5 text-xs font-extrabold uppercase px-2.5 py-1 rounded-lg bg-emerald-600 text-white">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Activated
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <span className="font-mono font-extrabold text-base text-emerald-950">
+                    {existingActivePromo.code}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyPromoCode(existingActivePromo.code)}
+                    className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold inline-flex items-center gap-1"
+                  >
+                    {copiedCode === existingActivePromo.code ? (
+                      <>
+                        <Check className="w-3 h-3" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" />
+                        Copy
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+              <div className="bg-white border border-emerald-300 rounded-xl px-3 py-2 text-xs font-extrabold text-emerald-950">
+                {existingActivePromo.approvalMessage ||
+                  `Start getting your earnings now by promoting your promo code ${existingActivePromo.code}`}
+              </div>
+              <p className="text-[11px] text-emerald-800">
+                Promo code already existing and active ({existingActivePromo.code}). One person can only have one promo code — your activated code works across all B-Express platforms for both drivers and customers!
+              </p>
+            </div>
+          )}
+
+          {existingUnapprovedPromo && !existingActivePromo && (
+            <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3.5 space-y-1.5 text-xs">
+              <div className="font-extrabold text-amber-950 flex items-center gap-1.5">
+                <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" />
+                Saved Promo Details Loaded ({existingUnapprovedPromo.code})
+              </div>
+              <p className="text-[11px] text-amber-900">
+                Each person can only have one promo code. Your previous details have been brought back below — review or update them and click{' '}
+                <span className="font-extrabold">Resend for Approval</span>.
+              </p>
+            </div>
+          )}
 
           <form onSubmit={handleSubmitRequest} className="space-y-3">
             <div>
@@ -298,9 +755,10 @@ export function PromoCreatorsView({
               <input
                 type="text"
                 required
+                disabled={Boolean(existingActivePromo)}
                 value={requesterName}
                 onChange={(e) => setRequesterName(e.target.value)}
-                className="w-full min-h-[42px] px-3.5 bg-blue-50/40 border border-blue-200 rounded-xl text-sm outline-none focus:border-blue-600"
+                className="w-full min-h-[42px] px-3.5 bg-blue-50/40 border border-blue-200 rounded-xl text-sm outline-none focus:border-blue-600 disabled:opacity-60"
               />
             </div>
 
@@ -383,7 +841,8 @@ export function PromoCreatorsView({
                 Social Media Profile Link (URL)
               </label>
               <input
-                type="url"
+                type="text"
+                inputMode="url"
                 value={socialLink}
                 onChange={(e) => setSocialLink(e.target.value)}
                 placeholder="https://tiktok.com/@nakondetrending"
@@ -410,23 +869,38 @@ export function PromoCreatorsView({
 
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Desired Promo Code *
+                Desired Promo Code (Ends with BX) *
               </label>
               <input
                 type="text"
                 required
+                disabled={Boolean(existingActivePromo)}
                 value={desiredCode}
                 onChange={(e) => setDesiredCode(sanitizePromoCode(e.target.value))}
-                placeholder="NAKONDE10"
-                className="w-full min-h-[42px] px-3.5 bg-blue-50/40 border border-blue-200 rounded-xl text-sm font-mono font-extrabold uppercase outline-none focus:border-blue-600"
+                onBlur={() => {
+                  if (desiredCode.trim()) {
+                    setDesiredCode(formatPromoCodeWithBX(desiredCode));
+                  }
+                }}
+                placeholder="NAKONDE10BX"
+                className="w-full min-h-[42px] px-3.5 bg-blue-50/40 border border-blue-200 rounded-xl text-sm font-mono font-extrabold uppercase outline-none focus:border-blue-600 disabled:opacity-60"
               />
-              <p className="text-[11px] text-slate-500 mt-0.5">
-                Note: Admin may adjust your promo code name before final approval.
-              </p>
+              {desiredCode.trim().length > 0 ? (
+                <div className="mt-1.5 flex items-center justify-between gap-2 bg-blue-50 border border-blue-200 rounded-lg px-2.5 py-1.5 text-[11px]">
+                  <span className="text-slate-600 font-semibold">Final Promo Code:</span>
+                  <span className="font-mono font-extrabold text-blue-900">
+                    {previewBxCode || '—'}
+                  </span>
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Every promo code must end with <span className="font-mono font-bold text-blue-900">BX</span> — automatically added if you forget (e.g. NAKONDE10 → NAKONDE10BX).
+                </p>
+              )}
             </div>
 
             {formError && (
-              <div className="bg-red-50 border border-red-200 text-red-800 text-xs rounded-xl px-3 py-2">
+              <div className="bg-red-50 border border-red-200 text-red-800 text-xs font-semibold rounded-xl px-3 py-2">
                 {formError}
               </div>
             )}
@@ -438,10 +912,18 @@ export function PromoCreatorsView({
 
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || Boolean(existingActivePromo)}
               className="w-full min-h-[46px] bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white font-extrabold text-sm rounded-xl transition-colors"
             >
-              {submitting ? 'Submitting Request...' : 'Submit Promo Code Request'}
+              {existingActivePromo
+                ? `Promo Code Already Active (${existingActivePromo.code})`
+                : submitting
+                  ? existingUnapprovedPromo
+                    ? 'Resending for Approval...'
+                    : 'Submitting Request...'
+                  : existingUnapprovedPromo
+                    ? 'Save Details & Resend for Approval'
+                    : 'Submit Promo Code Request'}
             </button>
           </form>
         </div>
@@ -550,11 +1032,22 @@ export function PromoCreatorsView({
                               </div>
                             </div>
 
-                            <div className="bg-amber-100/80 border border-amber-300 rounded-xl px-3 py-2 text-xs font-semibold text-amber-950 flex items-center gap-2">
-                              <Clock className="w-3.5 h-3.5 text-amber-800 shrink-0" />
-                              <span>
-                                Sent automatically to Admin for approval. Once approved, it turns green as Activated under Active Promo Codes Ready to Be Used.
-                              </span>
+                            <div className="bg-amber-100/80 border border-amber-300 rounded-xl px-3 py-2 text-xs font-semibold text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <Clock className="w-3.5 h-3.5 text-amber-800 shrink-0" />
+                                <span>
+                                  Waiting for Admin approval. Once approved, it turns green as Activated under Active Promo Codes Ready to Be Used.
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={resendingPromoId === promo.id}
+                                onClick={() => void handleResendForApproval(promo)}
+                                className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-[11px] font-extrabold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                {resendingPromoId === promo.id ? 'Resending...' : 'Resend for Approval'}
+                              </button>
                             </div>
                           </div>
                         );
@@ -641,13 +1134,33 @@ export function PromoCreatorsView({
                               </div>
                             </div>
 
-                            <div className="bg-white/90 border border-emerald-300 rounded-xl px-3 py-2 text-xs text-emerald-900 font-semibold flex flex-wrap items-center justify-between gap-2">
-                              <span>
-                                Activated &amp; Ready to Be Used — share <span className="font-mono font-extrabold">{promo.code}</span> with riders &amp; drivers.
-                              </span>
-                              <span className="text-[11px] font-medium text-emerald-800">
-                                Auto-deactivates after 30 days with no income
-                              </span>
+                            <div className="bg-white border-2 border-emerald-400 rounded-xl px-3.5 py-2.5 space-y-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-xs font-extrabold text-emerald-950">
+                                  {promo.approvalMessage ||
+                                    `Start getting your earnings now by promoting your promo code ${promo.code}`}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyPromoCode(promo.code)}
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-extrabold inline-flex items-center gap-1 shrink-0"
+                                >
+                                  {copiedCode === promo.code ? (
+                                    <>
+                                      <Check className="w-3 h-3" />
+                                      Copied
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3 h-3" />
+                                      Copy {promo.code}
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                              <div className="text-[11px] font-medium text-emerald-800">
+                                Works across all platforms for drivers &amp; customers · Auto-deactivates after 30 days with no income
+                              </div>
                             </div>
                           </div>
                         );
@@ -690,6 +1203,22 @@ export function PromoCreatorsView({
                           {promo.status === 'paused' && promo.deactivationReason && (
                             <div className="text-xs font-semibold text-red-800">
                               {promo.deactivationReason}
+                            </div>
+                          )}
+                          {!existingActivePromo && !isRejectedPromo(promo) && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                              <span className="text-[11px] text-slate-600">
+                                Not approved yet? Edit your details on the left or resend directly to Admin.
+                              </span>
+                              <button
+                                type="button"
+                                disabled={resendingPromoId === promo.id}
+                                onClick={() => void handleResendForApproval(promo)}
+                                className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-[11px] font-extrabold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                {resendingPromoId === promo.id ? 'Resending...' : 'Resend for Approval'}
+                              </button>
                             </div>
                           )}
                         </div>
