@@ -3,7 +3,7 @@ import {
   getRedirectResult,
   onAuthStateChanged,
   signInWithPopup,
-  signInWithRedirect,
+ 
   signOut,
   type User,
 } from 'firebase/auth';
