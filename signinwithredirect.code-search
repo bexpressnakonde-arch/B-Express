@@ -1,0 +1,13 @@
+# Query: signinwithredirect
+# ContextLines: 1
+
+2 results - 1 file
+
+src\App.tsx:
+    5    signInWithPopup,
+    6:   signInWithPopup,
+    7    signOut,
+
+  414          try {
+  415:           await signInWithPopup(auth, googleProvider);
+  416            return;
