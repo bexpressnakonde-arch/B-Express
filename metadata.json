@@ -1,0 +1,6 @@
+{
+  "name": "B-Express - Nakonde Only",
+  "description": "Nakonde-only ride-hailing platform connecting riders, subscribed drivers, and dispatch admins across Nakonde Town and the Zambia-Tanzania border.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
